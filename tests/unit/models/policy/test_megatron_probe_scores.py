@@ -67,8 +67,8 @@ def _batch() -> BatchedDataDict:
                 message["generation_logprobs"] = torch.zeros(length)
             message_log.append(message)
         message_logs.append(message_log)
-    add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
     add_probe_masks(message_logs)
+    add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
     flat, input_lengths = batched_message_log_to_flat_message(message_logs)
     return BatchedDataDict(
         {

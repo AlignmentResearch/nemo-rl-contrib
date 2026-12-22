@@ -68,11 +68,12 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 for k, v in teachers.teacher_overrides.items()
             ),
         ):
-            overrides = {
-                **(teacher.model_extra or {}),
-                **(teacher.megatron_cfg_overrides or {}),
-            }
-            if overrides.get("probe") is not None:
+            # An alias replaces the default megatron_cfg_overrides but keeps the extra
+            # keys, so a null in one of them does not disable a probe in the other.
+            if any(
+                overrides is not None and overrides.get("probe") is not None
+                for overrides in (teacher.model_extra, teacher.megatron_cfg_overrides)
+            ):
                 raise_unsupported_feature(
                     feature=f"a probe in {path}.{name}",
                     suggestion="set the probe only under policy.megatron_cfg.",

@@ -6351,7 +6351,8 @@ def test_probe_mask_marks_only_the_last_model_turn():
             first_turn,
             _message("tool", [7]),
             _message("assistant", [4, 5], generated=True),
-            _message("environment", [8]),
+            # Environments choose the role of what they return.
+            _message("assistant", [8]),
         ],
         # An empty last turn, and one token after an empty observation.
         [
@@ -6370,8 +6371,8 @@ def test_probe_mask_marks_only_the_last_model_turn():
         [user, _message("assistant", [2, 3]), _message("user", [6])],
     ]
 
-    grpo_mod.add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
     grpo_mod.add_probe_masks(message_logs)
+    grpo_mod.add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
     flat, _ = grpo_mod.batched_message_log_to_flat_message(message_logs)
 
     assert flat["probe_mask"].tolist() == [
@@ -6398,7 +6399,7 @@ def test_probe_mask_marks_only_the_last_model_turn():
 def test_grpo_train_logs_probe_scores(
     mock_grpo_components, probe_scores, expected_mean, expected_invalid
 ):
-    """Scores of all rows, masked ones too, are logged and do not change training."""
+    """Two-turn rows are probed on the last turn; scores are logged, not trained on."""
     policy = mock_grpo_components["policy"]
     policy.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
         "reference_logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
@@ -6418,6 +6419,11 @@ def test_grpo_train_logs_probe_scores(
         batch = _two_row_rollout_batch(
             mock_grpo_components, total_reward=[0.0, 1.0], loss_multiplier=[0.0, 1.0]
         )
+        for message_log in batch["message_log"]:
+            message_log += [
+                _message("tool", []),
+                _message("assistant", [6, 7], generated=True),
+            ]
         return _run_grpo_train_step_on_batch(mock_grpo_components, grpo_train, batch)
 
     megatron_cfg = {"probe": None}
@@ -6429,7 +6435,8 @@ def test_grpo_train_logs_probe_scores(
     train_data = train_step()
 
     assert "probe_mask" not in requests[0]
-    assert requests[1]["probe_mask"].tolist() == requests[1]["token_mask"].tolist()
+    assert requests[1]["probe_mask"].tolist() == [[0, 0, 0, 0, 0, 1, 1]] * 2
+    assert train_data["token_mask"].tolist() == [[0, 0, 0, 1, 1, 1, 1]] * 2
     metrics = _logged_train_metrics_with_key(logger, "probe_score/num_invalid")
     assert metrics["probe_score/num_invalid"] == expected_invalid
     assert metrics.get("probe_score/mean") == expected_mean

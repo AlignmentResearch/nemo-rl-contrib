@@ -181,20 +181,27 @@ def test_rejects_the_probe_in_the_reward_model_environment() -> None:
 
 
 @pytest.mark.parametrize(
-    "key",
+    "overrides",
     [
-        "default_teacher_cfg.megatron_cfg_overrides.probe",
+        {"default_teacher_cfg.megatron_cfg_overrides.probe": PROBE},
         # Unknown keys of these blocks join megatron_cfg_overrides.
-        "default_teacher_cfg.probe",
-        "teacher_overrides.math.megatron_cfg_overrides.probe",
+        {"default_teacher_cfg.probe": PROBE},
+        {"teacher_overrides.math.megatron_cfg_overrides.probe": PROBE},
+        # The alias drops the null of the default block, which restores the probe.
+        {
+            "default_teacher_cfg.probe": PROBE,
+            "default_teacher_cfg.megatron_cfg_overrides.probe": "null",
+            "teacher_overrides.default_teacher.megatron_cfg_overrides.use_fused_linear_logprobs": "false",
+        },
     ],
+    ids=["nested", "extra_key", "alias", "restored_by_alias"],
 )
-def test_rejects_the_probe_on_a_non_colocated_teacher(key, monkeypatch) -> None:
+def test_rejects_the_probe_on_a_non_colocated_teacher(overrides, monkeypatch) -> None:
     monkeypatch.setenv("HF_HOME", "/hf")  # The recipe's data paths interpolate it.
     with pytest.raises(ValueError, match=r"a probe in .*non_colocated_teachers"):
         _validate(
             "recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml",
-            [f"++{TEACHERS}.{key}={PROBE}"],
+            [f"++{TEACHERS}.{key}={value}" for key, value in overrides.items()],
             entrypoint=EntryPoint.GRPO,
             config_type=GRPOMasterConfig,
         )

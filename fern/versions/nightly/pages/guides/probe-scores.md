@@ -9,12 +9,11 @@ Probe scores are disabled by default. They work with synchronous GRPO (`examples
 
 ## Configuration
 
-Point `policy.megatron_cfg.probe` at a probe checkpoint and turn off sequence packing, which `examples/configs/grpo_math_1B.yaml` enables:
+Start from a Megatron GRPO recipe such as `examples/configs/grpo_math_1B_megatron.yaml`. Point `policy.megatron_cfg.probe` at a probe checkpoint and turn off sequence packing, which that recipe enables:
 
 ```yaml
 policy:
   megatron_cfg:
-    enabled: true
     probe:
       checkpoint_dir: /path/to/probe
   sequence_packing:

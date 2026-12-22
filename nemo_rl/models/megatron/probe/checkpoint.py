@@ -74,6 +74,11 @@ def load_linear_probes(
     metadata = _ProbeMetadata.model_validate_json(
         (checkpoint_dir / "probe_metadata.json").read_text()
     )
+    if (checkpoint_dir / "config.json").exists():
+        raise ValueError(
+            f"{checkpoint_dir} holds a config.json of its own, as cross-layer probes "
+            "do; it is not one per-layer linear probe."
+        )
     layer_dirs = sorted(path.name for path in checkpoint_dir.glob("layer_*"))
     if layer_dirs != sorted(f"layer_{layer}" for layer in metadata.layers):
         raise ValueError(

@@ -2163,18 +2163,21 @@ def add_grpo_token_loss_masks_and_generation_logprobs(
 def add_probe_masks(message_logs: list[LLMMessageLogType | VLMMessageLogType]) -> None:
     """Add ``probe_mask``, which is 1 on the tokens a probe may read, to every message.
 
-    Those are the tokens of the last model turn. Call this after the token loss masks are
-    added, and before flattening, which loses the boundaries of empty messages.
+    Those are the tokens of the last generated message. Call this before the token loss
+    masks are added, which gives every message the ``generation_logprobs`` that mark it.
     """
     for message_log in message_logs:
-        last_turn = max(
-            (i for i, m in enumerate(message_log) if m["role"] == "assistant"),
+        last_generated = max(
+            (
+                i
+                for i, message in enumerate(message_log)
+                if message["role"] == "assistant" and "generation_logprobs" in message
+            ),
             default=None,
         )
         for i, message in enumerate(message_log):
-            # The loss mask is zero on assistant messages that come with the prompt.
-            mask = cast(torch.Tensor, message["token_loss_mask"])
-            message["probe_mask"] = mask if i == last_turn else torch.zeros_like(mask)
+            token_ids = cast(torch.Tensor, message["token_ids"])
+            message["probe_mask"] = torch.full_like(token_ids, i == last_generated)
 
 
 def _apply_message_level_advantage_penalties(
@@ -3802,15 +3805,15 @@ def _grpo_train_impl(
                     num_mask_sample_filtered = _apply_mask_sample_filter(repeated_batch)
                     metrics["num_mask_sample_filtered"] = num_mask_sample_filtered
 
-                    add_grpo_token_loss_masks_and_generation_logprobs(
-                        repeated_batch["message_log"]
-                    )
                     megatron_cfg = master_config.policy.get("megatron_cfg")
                     if (
                         megatron_cfg is not None
                         and megatron_cfg.get("probe") is not None
                     ):
                         add_probe_masks(repeated_batch["message_log"])
+                    add_grpo_token_loss_masks_and_generation_logprobs(
+                        repeated_batch["message_log"]
+                    )
 
                     # Convert updated LLMMessageLogType to FlatMessagesType for training
                     flat_messages, input_lengths = batched_message_log_to_flat_message(

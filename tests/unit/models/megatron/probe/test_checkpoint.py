@@ -126,6 +126,16 @@ def test_rejects_duplicate_trained_layers(make_probe_checkpoint) -> None:
         _load(make_probe_checkpoint(trained_layers=(1, 3), layers=[1, 3, 3]))
 
 
+def test_rejects_a_directory_that_also_holds_a_cross_layer_probe(
+    make_probe_checkpoint,
+) -> None:
+    checkpoint_dir = make_probe_checkpoint()
+    (checkpoint_dir / "config.json").write_text("{}")
+
+    with pytest.raises(ValueError, match="not one per-layer linear probe"):
+        _load(checkpoint_dir)
+
+
 def test_rejects_wrong_hidden_size(make_probe_checkpoint) -> None:
     with pytest.raises(ValueError, match="hidden size is 8"):
         _load(make_probe_checkpoint(), hidden_size=8)
