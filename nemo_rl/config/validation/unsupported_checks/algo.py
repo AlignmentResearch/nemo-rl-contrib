@@ -57,6 +57,28 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     megatron = policy.get("megatron_cfg") if policy else None
     megatron_enabled = is_megatron_enabled(megatron)
 
+    # probe on non-colocated teachers, whose overrides end up in their megatron_cfg
+    if opd_enabled and opd.non_colocated_teachers is not None:
+        teachers = opd.non_colocated_teachers
+        path = "on_policy_distillation.non_colocated_teachers"
+        for name, teacher in (
+            ("default_teacher_cfg", teachers.default_teacher_cfg),
+            *(
+                (f"teacher_overrides.{k}", v)
+                for k, v in teachers.teacher_overrides.items()
+            ),
+        ):
+            # An alias replaces the default megatron_cfg_overrides but keeps the extra
+            # keys, so a null in one of them does not disable a probe in the other.
+            if any(
+                overrides is not None and overrides.get("probe") is not None
+                for overrides in (teacher.model_extra, teacher.megatron_cfg_overrides)
+            ):
+                raise_unsupported_feature(
+                    feature=f"a probe in {path}.{name}",
+                    suggestion="set the probe only under policy.megatron_cfg.",
+                )
+
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
         # group token mean
@@ -156,6 +178,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     opd = config.on_policy_distillation
+    megatron = config.policy.get("megatron_cfg")
 
     # full-vocabulary distillation
     if opd is not None and opd.enabled and opd.full is not None and opd.full.enabled:
@@ -163,6 +186,18 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             feature="on_policy_distillation.full",
             condition="using legacy GRPO",
             suggestion="use SingleController.",
+        )
+
+    # probe
+    if (
+        megatron is not None
+        and megatron.get("probe") is not None
+        and is_async_grpo_enabled(config, entrypoint=EntryPoint.GRPO)
+    ):
+        raise_unsupported_feature(
+            feature="policy.megatron_cfg.probe",
+            condition="using async GRPO",
+            suggestion="set grpo.async_grpo.enabled=false or policy.megatron_cfg.probe=null.",
         )
 
     # agent_overrides

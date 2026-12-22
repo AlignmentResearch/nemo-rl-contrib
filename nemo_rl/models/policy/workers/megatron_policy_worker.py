@@ -128,6 +128,7 @@ from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_obj_from_pp_rank,
     broadcast_tensors_from_last_stage,
 )
+from nemo_rl.models.megatron.probe.scorer import ProbeScorer
 from nemo_rl.models.megatron.router_replay import (
     router_replay_enabled,
     router_replay_layout,
@@ -1114,6 +1115,10 @@ class MegatronPolicyWorkerImpl(
         if self.should_disable_forward_pre_hook and self._forward_pre_hook_enabled():
             self._disable_forward_pre_hook_until_next_train_step()
 
+        # Teacher and generation workers copy this config but are never probed.
+        if init_optimizer:
+            self._init_probe_scorer()
+
         # Whether the model packs sequences + CP-shards inside its own forward
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
         # unpacked [B, S] batch rather than pre-packing + CP-sharding itself.
@@ -1217,6 +1222,23 @@ class MegatronPolicyWorkerImpl(
             label="init_complete", worker_type="MegatronPolicyWorker"
         )
         self._maybe_enable_manual_gc()
+
+    def _init_probe_scorer(self) -> None:
+        """Set up ``policy.megatron_cfg.probe``, if it is set. Collective over all ranks."""
+        probe_config = self.cfg["megatron_cfg"].get("probe")
+        if probe_config is None:
+            return
+        if self.processor is not None:
+            raise ValueError(
+                "policy.megatron_cfg.probe supports text-only training; this "
+                "entrypoint trains with a multimodal processor."
+            )
+        self._probe_scorer = ProbeScorer(
+            probe_config,
+            model=self.model,
+            hf_config=self.megatron_bridge.hf_pretrained.config,
+            device=torch.device("cuda"),
+        )
 
     def enable_forward_pre_hook(self):
         assert isinstance(self.model, DistributedDataParallel)
@@ -2818,6 +2840,7 @@ class MegatronPolicyWorkerImpl(
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
         keep_on_gpu: bool = False,
+        return_probe_scores: bool = False,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -2834,6 +2857,7 @@ class MegatronPolicyWorkerImpl(
           other ranks get an empty BatchedDataDict.
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
+          With ``return_probe_scores``, the same ranks also get "probe_scores" with shape [batch_size].
         """
         self.timer.start("get_logprobs")
         no_grad = torch.no_grad()
@@ -2887,7 +2911,21 @@ class MegatronPolicyWorkerImpl(
             require=require_router_replay,
         )
 
-        with maybe_r3_trace_stage("prev-logprob", enabled=use_router_replay):
+        probe_context = (
+            self._probe_scorer.capture(
+                self.model,
+                probe_mask=data["probe_mask"],
+                seq_length=padded_seq_length,
+                micro_batch_size=micro_batch_size,
+            )
+            if return_probe_scores
+            else nullcontext()
+        )
+
+        with (
+            maybe_r3_trace_stage("prev-logprob", enabled=use_router_replay),
+            probe_context as probe_capture,
+        ):
             list_of_logprobs = megatron_forward_backward(
                 model=self.model,
                 data_iterator=mb_iterator,
@@ -2905,6 +2943,13 @@ class MegatronPolicyWorkerImpl(
                 router_replay_train=False,
             )
 
+        # Every pipeline stage joins this reduction, so it precedes the early returns.
+        probe_scores = (
+            self._probe_scorer.scores(probe_capture)
+            if probe_capture is not None
+            else None
+        )
+
         if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
             tensors: dict[str, Optional[torch.Tensor]] = {
                 "logprobs": pad_and_concat(
@@ -2920,7 +2965,10 @@ class MegatronPolicyWorkerImpl(
         self.timer.stop("get_logprobs")
 
         if keep_on_gpu:
-            return BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+            result = BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+            if probe_scores is not None:
+                result["probe_scores"] = probe_scores
+            return result
         # Only the model-parallel replica leader is consumed by the driver.
         if not self._is_replica_leader():
             return BatchedDataDict[LogprobOutputSpec]()
@@ -2933,6 +2981,8 @@ class MegatronPolicyWorkerImpl(
         )
         cpu_logprobs.copy_(logprobs, non_blocking=False)
         result = BatchedDataDict[LogprobOutputSpec](logprobs=cpu_logprobs)
+        if probe_scores is not None:
+            result["probe_scores"] = probe_scores.cpu()
         return result
 
     def _resolve_output_layer_owner(self) -> Optional[Any]:

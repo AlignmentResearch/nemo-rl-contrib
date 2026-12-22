@@ -2428,6 +2428,52 @@ class TestReplicatedLogprobResult:
             assert not result
             empty_like.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("is_leader", "keep_on_gpu"), [(True, False), (False, False), (False, True)]
+    )
+    def test_every_rank_reduces_probe_scores_and_returns_them_with_its_logprobs(
+        self, is_leader, keep_on_gpu
+    ):
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=is_leader)
+        w._probe_scorer = MagicMock()
+        w._probe_scorer.capture.return_value = nullcontext("capture")
+        w._probe_scorer.scores.return_value = torch.tensor([0.25])
+        data = {"probe_mask": torch.tensor([[0, 1, 1]])}
+
+        with (
+            patch(f"{WORKER_MOD}.attach_media_token_validity_mask"),
+            patch(
+                f"{WORKER_MOD}.get_microbatch_iterator",
+                return_value=(iter(()), 3, 2, 3, 4),
+            ),
+            patch(f"{WORKER_MOD}.LogprobsPostProcessor"),
+            patch(f"{WORKER_MOD}._should_use_router_replay", return_value=False),
+            patch(f"{WORKER_MOD}.megatron_forward_backward"),
+            # A stage without logprobs of its own.
+            patch(
+                f"{WORKER_MOD}.parallel_state.is_pipeline_last_stage",
+                return_value=False,
+            ),
+            patch(
+                f"{WORKER_MOD}.broadcast_tensors_from_last_stage",
+                return_value={"logprobs": torch.zeros(1, 3)},
+            ),
+            patch(f"{WORKER_MOD}.torch.empty_like"),
+        ):
+            result = w.get_logprobs(
+                data=data, keep_on_gpu=keep_on_gpu, return_probe_scores=True
+            )
+
+        w._probe_scorer.capture.assert_called_once_with(
+            w.model, probe_mask=data["probe_mask"], seq_length=4, micro_batch_size=2
+        )
+        w._probe_scorer.scores.assert_called_once_with("capture")
+        if is_leader or keep_on_gpu:
+            assert result["probe_scores"].tolist() == [0.25]
+        else:
+            assert not result
+
     @pytest.mark.parametrize("is_leader", [False, True])
     def test_reference_logprobs_follow_the_replica_leader(self, is_leader):
         from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -2461,3 +2507,38 @@ class TestReplicatedLogprobResult:
             pytest.raises(KeyError, match="logprobs"),
         ):
             w.get_reference_policy_logprobs(data=MagicMock())
+
+
+class TestInitProbeScorer:
+    @staticmethod
+    def _worker(probe, processor=None):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.cfg["megatron_cfg"]["probe"] = probe
+        w.processor = processor
+        w.megatron_bridge = MagicMock()
+        return w
+
+    def test_builds_a_scorer_for_the_hf_model(self):
+        w = self._worker("probe config")
+        with patch(f"{WORKER_MOD}.ProbeScorer") as scorer_cls:
+            w._init_probe_scorer()
+
+        assert w._probe_scorer is scorer_cls.return_value
+        scorer_cls.assert_called_once_with(
+            "probe config",
+            model=w.model,
+            hf_config=w.megatron_bridge.hf_pretrained.config,
+            device=torch.device("cuda"),
+        )
+
+    def test_does_nothing_without_a_probe(self):
+        with patch(f"{WORKER_MOD}.ProbeScorer") as scorer_cls:
+            self._worker(None)._init_probe_scorer()
+
+        scorer_cls.assert_not_called()
+
+    def test_rejects_multimodal_training(self):
+        with pytest.raises(ValueError, match="multimodal processor"):
+            self._worker("probe config", processor="processor")._init_probe_scorer()

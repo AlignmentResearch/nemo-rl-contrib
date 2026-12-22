@@ -470,6 +470,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     loss_fn = config.loss_fn
+    megatron = config.policy.get("megatron_cfg")
 
     # pass at k
     if (
@@ -500,6 +501,18 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         raise ValueError(
             "loss_fn.use_kl_in_reward with nonzero loss_fn.reference_policy_kl_penalty "
             "requires real prev_logprobs. Disable loss_fn.force_on_policy_ratio."
+        )
+
+    # probe
+    if (
+        megatron is not None
+        and megatron.get("probe") is not None
+        and skips_policy_logprob_pass(loss_fn, grpo.seq_logprob_error_threshold)
+    ):
+        raise ValueError(
+            "policy.megatron_cfg.probe reads the policy logprob pass, which "
+            "loss_fn.force_on_policy_ratio skips. Disable loss_fn.force_on_policy_ratio "
+            "or set policy.megatron_cfg.probe=null."
         )
 
 

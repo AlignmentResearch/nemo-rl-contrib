@@ -146,6 +146,7 @@ policy:
     activation_checkpointing: false
     # Clear the RoPE cache and MoE dispatcher tensors after training; see MegatronConfig.
     clear_memory_caches_before_refit: false
+    probe: null # {checkpoint_dir: ...} scores rollouts with frozen probes; synchronous GRPO only. See the "Probe Scores" guide.
     # Training CUDA Graph settings; modules and warmup are inactive with impl "none".
     cuda_graph_impl: "none"
     cuda_graph_modules: []

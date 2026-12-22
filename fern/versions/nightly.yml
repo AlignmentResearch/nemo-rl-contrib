@@ -291,6 +291,9 @@ navigation:
     - page: Sampler Replay
       path: ./nightly/pages/guides/sampler-replay.md
       slug: sampler-replay
+    - page: Probe Scores
+      path: ./nightly/pages/guides/probe-scores.md
+      slug: probe-scores
     - page: Muon Optimizer
       path: ./nightly/pages/guides/muon-optimizer.md
       slug: muon-optimizer

@@ -665,10 +665,14 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
           a BatchedDataDict with key "logprobs" and shape [batch_size, sequence_length].
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
+          If data has a "probe_mask", also "probe_scores" with shape [batch_size].
         """
         with timer.time("get_logprobs/shard_data") if timer else nullcontext():
             sharded_data, unsorted_data_indices = self._shard_for_logprob(data)
         self._report_sharded_payload(sharded_data, "policy_get_logprobs")
+
+        # Only Megatron workers accept the keyword.
+        common_kwargs = {"return_probe_scores": True} if "probe_mask" in data else None
 
         with (
             timer.time("get_logprobs/submit_logprob_futures")
@@ -689,6 +693,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                     "tensor_parallel",
                     "pipeline_parallel",
                 ],
+                common_kwargs=common_kwargs,
             )
         logprobs: BatchedDataDict[LogprobOutputSpec] = BatchedDataDict.from_batches(
             self.worker_group.get_all_worker_results(futures)
