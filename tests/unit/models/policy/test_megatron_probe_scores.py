@@ -18,14 +18,19 @@ import pytest
 import torch
 from transformers import LlamaForCausalLM
 
+from nemo_rl.algorithms.grpo import (
+    add_grpo_token_loss_masks_and_generation_logprobs,
+    add_probe_masks,
+)
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.data.llm_message_utils import batched_message_log_to_flat_message
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
 )
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
-from nemo_rl.models.megatron.probe.config import ProbeConfig, ProbeConfigDisabled
+from nemo_rl.models.megatron.probe.config import ProbeConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from tests.unit.models.megatron.probe.conftest import write_probe_checkpoint
 from tests.unit.models.policy.test_megatron_worker import create_megatron_test_config
@@ -41,24 +46,37 @@ LAYER_OUTPUT_WORKER_FQN = (
 
 NUM_BLOCKS = 2
 HIDDEN_SIZE = 64
-INPUT_LENGTHS = [32, 20, 9, 14]
-# Generated turns of each row, as (start, end), and the token the probe should read.
-TURNS = [[(10, 32)], [(5, 10), (14, 20)], [(2, 6), (8, 9)], [(3, 14)]]
+# Tokens in each message of a row, which alternate between environment and model, and the
+# token the probe should read. The third row ends in a one-token model turn.
+MESSAGE_LENGTHS = [[10, 22], [5, 5, 4, 6, 3], [2, 4, 2, 1], [3, 11]]
 POSITIONS = [30, 18, None, 12]
 
 
 def _batch() -> BatchedDataDict:
     generator = torch.Generator().manual_seed(0)
-    token_mask = torch.zeros(len(TURNS), max(INPUT_LENGTHS))
-    for row, turns in enumerate(TURNS):
-        for start, end in turns:
-            token_mask[row, start:end] = 1
+    message_logs = []
+    for lengths in MESSAGE_LENGTHS:
+        message_log = []
+        for index, length in enumerate(lengths):
+            message = {
+                "role": "assistant" if index % 2 else "user",
+                "content": "",
+                "token_ids": torch.randint(0, 32000, (length,), generator=generator),
+            }
+            if index % 2:
+                message["generation_logprobs"] = torch.zeros(length)
+            message_log.append(message)
+        message_logs.append(message_log)
+    add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
+    add_probe_masks(message_logs)
+    flat, input_lengths = batched_message_log_to_flat_message(message_logs)
     return BatchedDataDict(
         {
-            "input_ids": torch.randint(0, 32000, token_mask.shape, generator=generator),
-            "input_lengths": torch.tensor(INPUT_LENGTHS, dtype=torch.int32),
-            "token_mask": token_mask,
-            "sample_mask": torch.ones(len(TURNS)),
+            "input_ids": flat["token_ids"],
+            "input_lengths": input_lengths,
+            "token_mask": flat["token_loss_mask"],
+            "probe_mask": flat["probe_mask"],
+            "sample_mask": torch.ones(len(message_logs)),
         }
     )
 
@@ -76,6 +94,8 @@ def probe_policy(request, tiny_llama_model_path, tmp_path, monkeypatch):
     )
     config = create_megatron_test_config(tiny_llama_model_path, pp=request.param)
     config["worker_extension_cls_fqn"] = LAYER_OUTPUT_WORKER_FQN
+    # The model fixture writes new random weights to the same path in every session.
+    config["megatron_cfg"]["force_reconvert_from_hf"] = True
     config["megatron_cfg"]["probe"] = ProbeConfig(
         enabled=True, checkpoint_dir=str(checkpoint_dir)
     )
@@ -88,6 +108,7 @@ def probe_policy(request, tiny_llama_model_path, tmp_path, monkeypatch):
         num_gpus_per_node=2,
         max_colocated_worker_groups=1,
     )
+    policy = None
     try:
         policy = Policy(
             cluster=cluster,
@@ -96,8 +117,9 @@ def probe_policy(request, tiny_llama_model_path, tmp_path, monkeypatch):
             init_reference_model=False,
         )
         yield policy, checkpoint_dir
-        policy.shutdown()
     finally:
+        if policy is not None:
+            policy.shutdown()
         cluster.shutdown()
 
 
@@ -114,7 +136,7 @@ def test_probe_scores_match_the_layer_outputs(
     policy.run_all_workers_single_data("keep_layer_outputs")
     probed = policy.get_logprobs(data)
     by_worker = policy.run_all_workers_single_data("pop_layer_outputs")
-    policy.cfg["megatron_cfg"]["probe"] = ProbeConfigDisabled(enabled=False)
+    del data["probe_mask"]
     unprobed = policy.get_logprobs(data)
 
     # The probe leaves the log-probabilities alone.
@@ -155,7 +177,8 @@ def test_probe_scores_match_the_layer_outputs(
     with torch.no_grad():
         hf_states = hf_model(data["input_ids"], output_hidden_states=True).hidden_states
     assert torch.equal(hf_outputs[0], hf_states[1])
-    is_input = torch.arange(max(INPUT_LENGTHS)) < data["input_lengths"][:, None]
+    sequence_length = data["input_ids"].shape[1]
+    is_input = torch.arange(sequence_length) < data["input_lengths"][:, None]
     for outputs, hf_output in zip(layer_outputs, hf_outputs, strict=True):
         error = (outputs.float() - hf_output)[is_input].norm()
         # The two blocks of this model differ by about half of their norm.

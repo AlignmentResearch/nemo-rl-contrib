@@ -135,6 +135,7 @@ from nemo_rl.models.generation.interfaces import (
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
+from nemo_rl.models.megatron.probe.config import ProbeConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -6328,6 +6329,64 @@ def test_grpo_train_logprob_pass_receives_the_statistics_mask(
     assert torch.equal(train_data["sample_mask"], torch.zeros(1))
 
 
+def _message(role: str, token_ids: list[int], *, generated: bool = False) -> dict:
+    message = {
+        "role": role,
+        "content": "",
+        "token_ids": torch.tensor(token_ids, dtype=torch.int64),
+    }
+    if generated:
+        message["generation_logprobs"] = torch.zeros(len(token_ids))
+    return message
+
+
+def test_probe_mask_marks_only_the_last_model_turn():
+    """Empty messages leave no trace in the flat loss mask, so the messages decide."""
+    user = _message("user", [1])
+    first_turn = _message("assistant", [2, 3], generated=True)
+    message_logs = [
+        # The environment also answers the last turn.
+        [
+            user,
+            first_turn,
+            _message("tool", [7]),
+            _message("assistant", [4, 5], generated=True),
+            _message("environment", [8]),
+        ],
+        # An empty last turn, and one token after an empty observation.
+        [
+            user,
+            first_turn,
+            _message("tool", [7]),
+            _message("assistant", [], generated=True),
+        ],
+        [
+            user,
+            first_turn,
+            _message("tool", []),
+            _message("assistant", [9], generated=True),
+        ],
+        # An assistant message of the prompt, and nothing generated.
+        [user, _message("assistant", [2, 3]), _message("user", [6])],
+    ]
+
+    grpo_mod.add_grpo_token_loss_masks_and_generation_logprobs(message_logs)
+    grpo_mod.add_probe_masks(message_logs)
+    flat, _ = grpo_mod.batched_message_log_to_flat_message(message_logs)
+
+    assert flat["probe_mask"].tolist() == [
+        [0, 0, 0, 0, 1, 1, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+    ]
+    # The loss mask alone cannot tell the second and third row from one turn.
+    assert flat["token_loss_mask"].tolist()[1:3] == [
+        [0, 1, 1, 0, 0, 0, 0],
+        [0, 1, 1, 1, 0, 0, 0],
+    ]
+
+
 @pytest.mark.parametrize(
     ("probe_scores", "expected_mean", "expected_invalid"),
     [
@@ -6339,22 +6398,38 @@ def test_grpo_train_logprob_pass_receives_the_statistics_mask(
 def test_grpo_train_logs_probe_scores(
     mock_grpo_components, probe_scores, expected_mean, expected_invalid
 ):
-    """Probe scores are logged per rollout and reduced, and stay out of training."""
-    batch = _two_row_rollout_batch(
-        mock_grpo_components, total_reward=[0.0, 1.0], loss_multiplier=[1.0, 1.0]
-    )
+    """Scores of all rows, masked ones too, are logged and do not change training."""
     policy = mock_grpo_components["policy"]
-    policy.get_logprobs.side_effect = lambda data, **_kw: {
-        "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32),
-        "probe_scores": torch.tensor(probe_scores),
-    }
     policy.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
         "reference_logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
     }
+    requests = []
 
-    train_data = _run_grpo_train_step_on_batch(mock_grpo_components, grpo_train, batch)
+    def get_logprobs(data, **_kwargs):
+        requests.append(data)
+        result = {"logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)}
+        if "probe_mask" in data:
+            result["probe_scores"] = torch.tensor(probe_scores)
+        return result
 
+    policy.get_logprobs.side_effect = get_logprobs
+
+    def train_step():
+        batch = _two_row_rollout_batch(
+            mock_grpo_components, total_reward=[0.0, 1.0], loss_multiplier=[0.0, 1.0]
+        )
+        return _run_grpo_train_step_on_batch(mock_grpo_components, grpo_train, batch)
+
+    unprobed_train_data = train_step()
+    mock_grpo_components["master_config"].policy["megatron_cfg"] = {
+        "probe": ProbeConfig(enabled=True, checkpoint_dir="/probe")
+    }
     logger = mock_grpo_components["logger"]
+    logger.reset_mock()
+    train_data = train_step()
+
+    assert "probe_mask" not in requests[0]
+    assert requests[1]["probe_mask"].tolist() == requests[1]["token_mask"].tolist()
     metrics = _logged_train_metrics_with_key(logger, "probe_score/num_invalid")
     assert metrics["probe_score/num_invalid"] == expected_invalid
     assert metrics.get("probe_score/mean") == expected_mean
@@ -6364,7 +6439,9 @@ def test_grpo_train_logs_probe_scores(
         if call.args[1].startswith("train_data_step")
     ]
     assert train_dump["probe_scores"] == pytest.approx(probe_scores, nan_ok=True)
-    assert "probe_scores" not in train_data
+    assert set(train_data) == set(unprobed_train_data)
+    for key, value in train_data.items():
+        assert torch.equal(value, unprobed_train_data[key]), key
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])

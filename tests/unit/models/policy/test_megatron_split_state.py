@@ -2437,13 +2437,13 @@ class TestReplicatedLogprobResult:
         w._probe_scorer = MagicMock()
         w._probe_scorer.capture.return_value = nullcontext("capture")
         w._probe_scorer.scores.return_value = torch.tensor([0.25])
-        data = {"token_mask": torch.tensor([[0, 1, 1]])}
+        data = {"probe_mask": torch.tensor([[0, 1, 1]])}
 
         with (
             patch(f"{WORKER_MOD}.attach_media_token_validity_mask"),
             patch(
                 f"{WORKER_MOD}.get_microbatch_iterator",
-                return_value=(iter(()), 1, 1, 3, 4),
+                return_value=(iter(()), 3, 2, 3, 4),
             ),
             patch(f"{WORKER_MOD}.LogprobsPostProcessor"),
             patch(f"{WORKER_MOD}._should_use_router_replay", return_value=False),
@@ -2462,7 +2462,7 @@ class TestReplicatedLogprobResult:
             result = w.get_logprobs(data=data, return_probe_scores=True)
 
         w._probe_scorer.capture.assert_called_once_with(
-            w.model, token_mask=data["token_mask"], seq_length=4, micro_batch_size=1
+            w.model, probe_mask=data["probe_mask"], seq_length=4, micro_batch_size=2
         )
         w._probe_scorer.scores.assert_called_once_with("capture")
         if is_leader:

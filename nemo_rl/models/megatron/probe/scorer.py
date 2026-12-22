@@ -31,7 +31,6 @@ from nemo_rl.models.megatron.probe.capture import ProbeLogitCapture
 from nemo_rl.models.megatron.probe.checkpoint import load_linear_probes
 from nemo_rl.models.megatron.probe.config import ProbeConfig
 from nemo_rl.models.megatron.probe.decoder_blocks import block_output_layer_numbers
-from nemo_rl.models.megatron.probe.positions import select_probe_positions
 
 
 class ProbeScorer:
@@ -89,7 +88,7 @@ class ProbeScorer:
         self,
         model: nn.Module,
         *,
-        token_mask: torch.Tensor,
+        probe_mask: torch.Tensor,
         seq_length: int,
         micro_batch_size: int,
     ) -> Iterator[ProbeLogitCapture]:
@@ -97,19 +96,17 @@ class ProbeScorer:
 
         Args:
             model: This pipeline stage's (possibly wrapped) model.
-            token_mask: ``[B, S]`` mask of the generated tokens, with rows in the order
-                the micro-batch iterator yields them.
+            probe_mask: ``[B, S]`` mask of the tokens the probe may read, with rows in
+                the order the micro-batch iterator yields them.
             seq_length: Padded sequence length the decoder runs at.
             micro_batch_size: Rows in each micro-batch.
 
         Yields:
             The capture to pass to :meth:`scores` once the forward has finished.
         """
-        positions, is_valid = select_probe_positions(token_mask)
         capture = ProbeLogitCapture(
             self._probes,
-            positions=positions,
-            is_valid=is_valid,
+            probe_mask=probe_mask,
             seq_length=seq_length,
             micro_batch_size=micro_batch_size,
             device=self._device,

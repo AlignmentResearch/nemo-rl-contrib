@@ -49,10 +49,13 @@ def _probe(seed: int) -> LinearProbe:
 
 
 def _capture(probes: dict[int, LinearProbe], positions: list[int]) -> ProbeLogitCapture:
+    """Capture the given token of each row, by marking it and the one after it."""
+    probe_mask = torch.zeros(len(positions), SEQ_LENGTH)
+    for row, position in enumerate(positions):
+        probe_mask[row, position : position + 2] = 1
     return ProbeLogitCapture(
         probes,
-        positions=torch.tensor(positions),
-        is_valid=torch.ones(len(positions), dtype=torch.bool),
+        probe_mask=probe_mask,
         seq_length=SEQ_LENGTH,
         micro_batch_size=MICRO_BATCH_SIZE,
         device=torch.device("cpu"),
@@ -79,7 +82,7 @@ def layers() -> nn.ModuleList:
 
 def test_projects_each_rows_position_over_micro_batches(layers) -> None:
     probes = {5: _probe(0), 6: _probe(1), 2: _probe(2)}
-    positions = [5, 0, 2, 3, 1, 4]
+    positions = [4, 0, 2, 3, 1, 4]
     # Batch-first here, so that row i of the batch is batch[i].
     batch = torch.randn(len(positions), SEQ_LENGTH, HIDDEN_SIZE)
     capture = _capture(probes, positions)
@@ -145,24 +148,35 @@ def test_rejects_other_hidden_state_layouts(layers, shape) -> None:
             _run(layers, torch.zeros(shape))
 
 
-def test_rejects_more_rows_than_the_batch_holds(layers) -> None:
-    hidden_states = torch.zeros(SEQ_LENGTH, MICRO_BATCH_SIZE, HIDDEN_SIZE)
+def test_reads_the_second_last_marked_token() -> None:
+    hidden_states = torch.arange(SEQ_LENGTH * HIDDEN_SIZE, dtype=torch.float32)
+    hidden_states = hidden_states.view(SEQ_LENGTH, 1, HIDDEN_SIZE).expand(-1, 2, -1)
+    probe_mask = torch.tensor(
+        [
+            [0, 0, 1, 1, 1, 0],  # reads index 3
+            [1, 1, 0, 0, 0, 0],  # starts the row, reads index 0
+            [0, 0, 0, 0, 1, 1],  # ends the row, reads index 4
+            [0, 0, 0, 0, 0, 1],  # one token
+            [1, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0],
+        ]
+    )
+    layers = nn.ModuleList([_DecoderLayer(1, returns_tuple=False)])
+    capture = ProbeLogitCapture(
+        {1: _probe(0)},
+        probe_mask=probe_mask,
+        seq_length=SEQ_LENGTH,
+        micro_batch_size=MICRO_BATCH_SIZE,
+        device=torch.device("cpu"),
+    )
 
-    with pytest.raises(RuntimeError, match="more than the 2 rows"):
-        with _capture({5: _probe(0)}, [0, 1]).capture_context(layers):
+    with capture.capture_context(layers):
+        for _ in range(3):
             _run(layers, hidden_states)
-            _run(layers, hidden_states)
 
-
-@pytest.mark.parametrize("positions", [[-1, 0], [0, SEQ_LENGTH]])
-def test_rejects_positions_outside_the_sequence(positions) -> None:
-    with pytest.raises(ValueError, match="must lie in"):
-        _capture({5: _probe(0)}, positions)
-
-
-def test_rejects_a_boolean_position_mask() -> None:
-    with pytest.raises(TypeError, match="int64"):
-        _capture({5: _probe(0)}, [True, False])
+    assert capture.is_valid.tolist() == [True, True, True, False, False, False]
+    expected = _probe(0).logits(hidden_states[[3, 0, 4], 0] + 1)
+    torch.testing.assert_close(capture.logits[0, :3], expected)
 
 
 def test_counts_both_layers_that_share_a_number() -> None:

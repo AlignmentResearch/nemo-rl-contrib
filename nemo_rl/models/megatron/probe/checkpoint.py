@@ -33,7 +33,7 @@ class _ProbeMetadata(BaseModel, strict=True):
     layers: Annotated[list[int], Field(min_length=1)]
     # Pools the scores of the read tokens; both give the same score on one token.
     eval_sequence_aggregator: Literal["mean", "last"]
-    # The token window the probe was trained on, which select_probe_positions implements.
+    # The token window the probe was trained on, which ProbeLogitCapture implements.
     obfuscate_over: Literal["second-last-token-generation"]
     layer_rule: _LayerRule
 

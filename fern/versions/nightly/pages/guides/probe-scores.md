@@ -24,11 +24,11 @@ policy:
 
 ## What the probe reads
 
-- **Token.** The second-last token of the rollout's final generated turn. When the rollout ended with an end-of-turn token, this is the last token before it. A rollout that was cut off has no end-of-turn token, so the probe reads one token earlier than it would otherwise.
+- **Token.** The second-last token of the rollout's last model turn, which is the last token before end-of-turn. A turn that ended without an end-of-turn token, because it hit a length limit or a stop string, is read one token early. NeMo-Gym drops an empty model turn from the rollout, so there the turn before it counts as the last.
 - **Layers.** The layers in the checkpoint's `layer_rule.used_layers`. Layer `k` is the output of the 0-based Hugging Face decoder block `k`, which is `hidden_states[k + 1]` for every block but the last.
 - **Score.** Each layer has its own linear probe. The score is the mean of their sigmoids, between 0 and 1. The projection runs in float32.
 
-A final turn with fewer than two tokens has no token to read. That rollout is invalid: it gets no score and does not enter the mean.
+A last turn with fewer than two tokens has no token to read. That rollout is invalid: it gets no score and does not enter the mean.
 
 ## Checkpoint format
 

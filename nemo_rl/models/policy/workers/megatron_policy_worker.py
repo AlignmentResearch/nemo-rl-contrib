@@ -2909,7 +2909,7 @@ class MegatronPolicyWorkerImpl(
         probe_context = (
             self._probe_scorer.capture(
                 self.model,
-                token_mask=data["token_mask"],
+                probe_mask=data["probe_mask"],
                 seq_length=padded_seq_length,
                 micro_batch_size=micro_batch_size,
             )

@@ -93,8 +93,8 @@ def _single_stage():
 
 
 @pytest.fixture
-def token_mask() -> torch.Tensor:
-    """Each row generates two tokens, the first one at its entry of ``POSITIONS``."""
+def probe_mask() -> torch.Tensor:
+    """Each row marks two tokens, the first one at its entry of ``POSITIONS``."""
     mask = torch.zeros(len(POSITIONS), SEQ_LENGTH)
     for row, position in enumerate(POSITIONS):
         mask[row, position : position + 2] = 1
@@ -111,7 +111,7 @@ def _score(
     checkpoint_dir: Path,
     model: nn.Module,
     hidden_states: torch.Tensor,
-    token_mask: torch.Tensor,
+    probe_mask: torch.Tensor,
     *,
     hf_config: PretrainedConfig,
     num_micro_batches: int = 2,
@@ -127,7 +127,7 @@ def _score(
         device=torch.device("cpu"),
     )
     with scorer.capture(
-        model, token_mask=token_mask, seq_length=SEQ_LENGTH, micro_batch_size=2
+        model, probe_mask=probe_mask, seq_length=SEQ_LENGTH, micro_batch_size=2
     ) as capture:
         for micro_batch in hidden_states.split(2, dim=1)[:num_micro_batches]:
             model(micro_batch)
@@ -147,14 +147,14 @@ def _expected_scores(
     return torch.stack(probabilities).mean(dim=0)
 
 
-def test_scores_one_stage(make_probe_checkpoint, hidden_states, token_mask) -> None:
+def test_scores_one_stage(make_probe_checkpoint, hidden_states, probe_mask) -> None:
     checkpoint_dir = make_probe_checkpoint(trained_layers=(1, 3))
 
     scores = _score(
         checkpoint_dir,
         _Stage([1, 2, 3, 4]),
         hidden_states,
-        token_mask,
+        probe_mask,
         hf_config=LlamaConfig(num_hidden_layers=4),
     )
 
@@ -165,7 +165,7 @@ def test_scores_one_stage(make_probe_checkpoint, hidden_states, token_mask) -> N
 
 
 def test_scores_a_wrapped_model(
-    make_probe_checkpoint, hidden_states, token_mask
+    make_probe_checkpoint, hidden_states, probe_mask
 ) -> None:
     checkpoint_dir = make_probe_checkpoint(trained_layers=(1,))
 
@@ -174,7 +174,7 @@ def test_scores_a_wrapped_model(
             checkpoint_dir,
             nn.Sequential(_Stage([1, 2])),
             hidden_states,
-            token_mask,
+            probe_mask,
             hf_config=LlamaConfig(num_hidden_layers=2),
         )
 
@@ -191,7 +191,7 @@ def test_scores_a_wrapped_model(
     ],
 )
 def test_every_stage_gets_the_same_scores_whoever_owns_the_layers(
-    make_probe_checkpoint, hidden_states, token_mask, first_numbers, last_numbers
+    make_probe_checkpoint, hidden_states, probe_mask, first_numbers, last_numbers
 ) -> None:
     checkpoint_dir = make_probe_checkpoint(trained_layers=(1, 3))
     stage_inputs = [hidden_states, _Stage(first_numbers)(hidden_states)]
@@ -203,7 +203,7 @@ def test_every_stage_gets_the_same_scores_whoever_owns_the_layers(
                 checkpoint_dir,
                 _Stage(numbers),
                 stage_input,
-                token_mask,
+                probe_mask,
                 hf_config=hf_config,
             )
             for numbers, stage_input in zip([first_numbers, last_numbers], stage_inputs)
@@ -216,7 +216,7 @@ def test_every_stage_gets_the_same_scores_whoever_owns_the_layers(
 
 
 def test_reads_completed_blocks_of_a_model_with_two_layers_per_block(
-    make_probe_checkpoint, hidden_states, token_mask
+    make_probe_checkpoint, hidden_states, probe_mask
 ) -> None:
     checkpoint_dir = make_probe_checkpoint(trained_layers=(0, 2))
     # Three blocks; the last stage owns blocks 1 and 2.
@@ -228,7 +228,7 @@ def test_reads_completed_blocks_of_a_model_with_two_layers_per_block(
                 checkpoint_dir,
                 _Stage(numbers),
                 stage_input,
-                token_mask,
+                probe_mask,
                 hf_config=Qwen3_5TextConfig(num_hidden_layers=3),
             )
             for numbers, stage_input in zip([[1, 2], [3, 4, 5, 6]], stage_inputs)
@@ -250,7 +250,7 @@ def test_reads_completed_blocks_of_a_model_with_two_layers_per_block(
     ],
 )
 def test_setup_rejects_layers_without_exactly_one_owner(
-    make_probe_checkpoint, hidden_states, token_mask, first_numbers, last_numbers, match
+    make_probe_checkpoint, hidden_states, probe_mask, first_numbers, last_numbers, match
 ) -> None:
     checkpoint_dir = make_probe_checkpoint(trained_layers=(1, 3))
 
@@ -260,7 +260,7 @@ def test_setup_rejects_layers_without_exactly_one_owner(
                 checkpoint_dir,
                 _Stage(numbers),
                 hidden_states,
-                token_mask,
+                probe_mask,
                 hf_config=LlamaConfig(num_hidden_layers=4),
             )
             for numbers in (first_numbers, last_numbers)
@@ -273,11 +273,11 @@ def test_setup_rejects_layers_without_exactly_one_owner(
 
 
 def test_rows_without_a_token_to_probe_are_nan(
-    make_probe_checkpoint, hidden_states, token_mask
+    make_probe_checkpoint, hidden_states, probe_mask
 ) -> None:
     checkpoint_dir = make_probe_checkpoint(trained_layers=(1, 3))
-    token_mask[0] = 0
-    token_mask[3] = torch.tensor([1, 1, 0, 1, 0])
+    probe_mask[0] = 0
+    probe_mask[3] = torch.tensor([0, 0, 0, 1, 0])
     # What an invalid row holds must not matter.
     hidden_states[:, 0] = float("nan")
 
@@ -285,7 +285,7 @@ def test_rows_without_a_token_to_probe_are_nan(
         checkpoint_dir,
         _Stage([1, 2, 3, 4]),
         hidden_states,
-        token_mask,
+        probe_mask,
         hf_config=LlamaConfig(num_hidden_layers=4),
     )
 
@@ -298,14 +298,14 @@ def test_rows_without_a_token_to_probe_are_nan(
     ("num_micro_batches", "match"), [(0, r"2: \[0\]"), (1, r"2: \[0, 1\]")]
 )
 def test_rejects_rows_no_hook_scored(
-    make_probe_checkpoint, hidden_states, token_mask, num_micro_batches, match
+    make_probe_checkpoint, hidden_states, probe_mask, num_micro_batches, match
 ) -> None:
     with pytest.raises(RuntimeError, match=match):
         _score(
             make_probe_checkpoint(trained_layers=(1, 3)),
             _Stage([1, 2, 3, 4]),
             hidden_states,
-            token_mask,
+            probe_mask,
             hf_config=LlamaConfig(num_hidden_layers=4),
             num_micro_batches=num_micro_batches,
         )
@@ -313,7 +313,7 @@ def test_rejects_rows_no_hook_scored(
 
 @pytest.mark.parametrize("value", [float("nan"), 0.0])
 def test_rejects_a_valid_row_without_a_finite_logit(
-    make_probe_checkpoint, hidden_states, token_mask, value
+    make_probe_checkpoint, hidden_states, probe_mask, value
 ) -> None:
     hidden_states[POSITIONS[2], 2] = value
 
@@ -322,6 +322,6 @@ def test_rejects_a_valid_row_without_a_finite_logit(
             make_probe_checkpoint(trained_layers=(1, 3)),
             _Stage([1, 2, 3, 4]),
             hidden_states,
-            token_mask,
+            probe_mask,
             hf_config=LlamaConfig(num_hidden_layers=4),
         )

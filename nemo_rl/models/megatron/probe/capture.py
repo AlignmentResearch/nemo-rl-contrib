@@ -43,8 +43,7 @@ class ProbeLogitCapture:
         self,
         probes: dict[int, LinearProbe],
         *,
-        positions: torch.Tensor,
-        is_valid: torch.Tensor,
+        probe_mask: torch.Tensor,
         seq_length: int,
         micro_batch_size: int,
         device: torch.device,
@@ -53,29 +52,24 @@ class ProbeLogitCapture:
 
         Args:
             probes: The probe of each Megatron decoder layer, by ``layer_number``.
-            positions: ``[B]`` int64 sequence index of the probed token of each row.
-            is_valid: ``[B]`` bool mask of the rows that have a token to probe.
+            probe_mask: ``[B, S]`` mask of the tokens the probe may read, with rows in
+                the order the micro-batch iterator yields them.
             seq_length: Padded sequence length the decoder runs at.
             micro_batch_size: Rows in each micro-batch.
             device: Device of the model and the probes.
         """
-        # Indexing with a bool tensor would select a mask instead of positions.
-        if positions.dtype != torch.int64:
-            raise TypeError(f"probe positions must be int64; got {positions.dtype}.")
-        # A negative index would silently read from the end of the padded row.
-        if positions.min() < 0 or positions.max() >= seq_length:
-            raise ValueError(
-                f"probe positions must lie in [0, {seq_length}); got "
-                f"{positions.tolist()}."
-            )
+        # Published linear probes read the second-last token of an answer, the one
+        # before end-of-turn. argmax gives rows without one an unused index of 0.
+        mask = probe_mask.bool().to(device)
+        is_probed = mask & (mask.flip(1).cumsum(dim=1).flip(1) == 2)
+        self.is_valid = is_probed.any(dim=1)
         self._probes = probes
-        self._positions = positions.to(device)
+        self._positions = is_probed.int().argmax(dim=1)
         self._seq_length = seq_length
         self._micro_batch_size = micro_batch_size
         self._micro_batch_rows = torch.arange(micro_batch_size, device=device)
-        self.is_valid = is_valid.to(device)
         self.logits = torch.zeros(
-            len(probes), len(positions), dtype=torch.float32, device=device
+            len(probes), len(probe_mask), dtype=torch.float32, device=device
         )
         self.row_counts = torch.zeros_like(self.logits)
 
@@ -117,11 +111,6 @@ class ProbeLogitCapture:
                     f"outputs of shape {expected}; got {tuple(hidden_states.shape)}."
                 )
             rows = slice(next_row, next_row + self._micro_batch_size)
-            if rows.stop > len(self._positions):
-                raise RuntimeError(
-                    f"A probed layer ran on more than the {len(self._positions)} "
-                    "rows of the batch."
-                )
             probed = hidden_states.detach()[
                 self._positions[rows], self._micro_batch_rows
             ]

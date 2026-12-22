@@ -77,7 +77,9 @@ from nemo_rl.algorithms.utils import (
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
+    get_probe_config,
     get_required_env_names,
+    is_probe_enabled,
     skips_policy_logprob_pass,
 )
 from nemo_rl.data import DataConfig
@@ -2160,6 +2162,23 @@ def add_grpo_token_loss_masks_and_generation_logprobs(
                     message[key] = torch.zeros_like(token_ids)
 
 
+def add_probe_masks(message_logs: list[LLMMessageLogType | VLMMessageLogType]) -> None:
+    """Add ``probe_mask``, which is 1 on the tokens a probe may read, to every message.
+
+    Those are the tokens of the last model turn. Call this after the token loss masks are
+    added, and before flattening, which loses the boundaries of empty messages.
+    """
+    for message_log in message_logs:
+        last_turn = max(
+            (i for i, m in enumerate(message_log) if m["role"] == "assistant"),
+            default=None,
+        )
+        for i, message in enumerate(message_log):
+            # The loss mask is zero on assistant messages that come with the prompt.
+            mask = message["token_loss_mask"]
+            message["probe_mask"] = mask if i == last_turn else torch.zeros_like(mask)
+
+
 def _apply_message_level_advantage_penalties(
     train_data: BatchedDataDict[ClippedPGLossDataDict],
     message_logs: list[LLMMessageLogType | VLMMessageLogType],
@@ -3788,6 +3807,10 @@ def _grpo_train_impl(
                     add_grpo_token_loss_masks_and_generation_logprobs(
                         repeated_batch["message_log"]
                     )
+                    if is_probe_enabled(
+                        get_probe_config(master_config.policy.get("megatron_cfg"))
+                    ):
+                        add_probe_masks(repeated_batch["message_log"])
 
                     # Convert updated LLMMessageLogType to FlatMessagesType for training
                     flat_messages, input_lengths = batched_message_log_to_flat_message(
@@ -3886,6 +3909,9 @@ def _grpo_train_impl(
                     _preserve_router_replay_routed_experts(
                         logprob_data, flat_messages, master_config.policy
                     )
+
+                    if "probe_mask" in flat_messages:
+                        logprob_data["probe_mask"] = flat_messages["probe_mask"]
 
                     if not skip_prev_logprobs:
                         prev_lp_result = policy.get_logprobs(logprob_data, timer=timer)

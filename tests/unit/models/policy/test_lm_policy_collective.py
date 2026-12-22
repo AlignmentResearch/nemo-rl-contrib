@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.megatron.probe.config import ProbeConfig, ProbeConfigDisabled
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 
@@ -341,39 +342,42 @@ def test_policy_forwards_packed_collective_options_to_workers():
     ]
 
 
-@pytest.mark.parametrize(
-    ("megatron_cfg", "expected"),
-    [
-        (
-            {"probe": ProbeConfig(enabled=True, checkpoint_dir="/probe")},
-            {"return_probe_scores": True},
-        ),
-        ({"probe": ProbeConfigDisabled(enabled=False)}, None),
-        ({}, None),
-    ],
-)
-def test_policy_asks_for_probe_scores_only_with_a_probe(megatron_cfg, expected):
+@pytest.mark.parametrize("has_probe_mask", [True, False])
+def test_policy_asks_for_probe_scores_only_with_a_probe_mask(has_probe_mask):
     """Automodel workers do not accept the keyword, so it must stay absent."""
-    seen = []
+    calls = []
 
     class WorkerGroup:
         def run_all_workers_sharded_data(self, method_name, **kwargs):
-            seen.append((method_name, kwargs["common_kwargs"]))
+            calls.append((method_name, kwargs["common_kwargs"]))
+            return kwargs["data"]
 
-        def get_all_worker_results(self, _futures):
+        def get_all_worker_results(self, shards):
+            # Score each row by its token, so that the order of the rows shows.
             return [
-                {"logprobs": torch.zeros(1, 2), "probe_scores": torch.tensor([score])}
-                for score in (0.25, 0.75)
+                {"logprobs": torch.zeros(len(shard["input_ids"]), 2)}
+                | (
+                    {"probe_scores": shard["input_ids"][:, 0] / 4}
+                    if calls[-1][1]
+                    else {}
+                )
+                for shard in shards
             ]
 
     policy = Policy.__new__(Policy)
     policy.worker_group = WorkerGroup()
-    policy.cfg = {"megatron_cfg": megatron_cfg}
     policy.debug_payload_metrics = False
-    policy._shard_for_logprob = lambda data: ([data], None)
+    policy.use_dynamic_batches = policy.use_sequence_packing = False
+    policy.sharding_annotations = SimpleNamespace(get_axis_size=lambda _axis: 2)
+    data = BatchedDataDict({"input_ids": torch.arange(4)[:, None]})
+    if has_probe_mask:
+        data["probe_mask"] = torch.ones(4, 1)
 
-    result = policy.get_logprobs(BatchedDataDict())
+    result = policy.get_logprobs(data)
 
-    assert seen == [("get_logprobs", expected)]
-    # Data-parallel shards come back in batch order.
-    assert result["probe_scores"].tolist() == [0.25, 0.75]
+    if has_probe_mask:
+        assert calls == [("get_logprobs", {"return_probe_scores": True})]
+        assert result["probe_scores"].tolist() == [0.0, 0.25, 0.5, 0.75]
+    else:
+        assert calls == [("get_logprobs", None)]
+        assert "probe_scores" not in result
