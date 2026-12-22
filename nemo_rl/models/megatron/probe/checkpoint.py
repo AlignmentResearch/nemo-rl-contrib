@@ -22,16 +22,6 @@ from pydantic import BaseModel, Field
 
 from nemo_rl.models.megatron.probe.linear import InputNormalization, LinearProbe
 
-_STATE_KEYS = {
-    "linear.weight",
-    "linear.bias",
-    "input_scale",
-    "input_mean",
-    # Calibration buffers every saved probe carries; the format's score ignores them.
-    "platt_A",
-    "platt_B",
-}
-
 
 class _LayerRule(BaseModel, strict=True):
     used_layers: Annotated[list[int], Field(min_length=1)]
@@ -40,9 +30,10 @@ class _LayerRule(BaseModel, strict=True):
 class _ProbeMetadata(BaseModel, strict=True):
     """The fields of ``probe_metadata.json`` that decide a linear probe's score."""
 
-    layers: list[int]
-    # The token window the probe was trained on; only one-token windows fit a
-    # single position per row.
+    layers: Annotated[list[int], Field(min_length=1)]
+    # Pools the scores of the read tokens; both give the same score on one token.
+    eval_sequence_aggregator: Literal["mean", "last"]
+    # The token window the probe was trained on, which select_probe_positions implements.
     obfuscate_over: Literal["second-last-token-generation"]
     layer_rule: _LayerRule
 
@@ -61,47 +52,51 @@ class _LayerProbeConfig(BaseModel, strict=True):
 
 
 def load_linear_probes(
-    checkpoint_dir: Path,
-    *,
-    layers: list[int] | None,
-    hidden_size: int,
-    device: torch.device,
+    checkpoint_dir: Path, *, hidden_size: int, device: torch.device
 ) -> dict[int, LinearProbe]:
-    """Load the linear probe of each requested decoder layer.
+    """Load the linear probes whose probabilities the checkpoint averages into its score.
 
     Args:
         checkpoint_dir: Directory with ``probe_metadata.json`` and ``layer_<L>/``.
-        layers: 0-based decoder blocks to load, or None for the layers the
-            checkpoint averages into its score.
         hidden_size: Hidden size of the policy the probes will read.
         device: Where to put the weights.
 
     Returns:
-        The probes, keyed by decoder block.
+        The probes of ``layer_rule.used_layers``, keyed by 0-based Hugging Face
+        decoder block, in the order of the checkpoint's ``layers``.
 
     Raises:
         FileNotFoundError: If a file of the checkpoint is missing.
-        ValueError: If the checkpoint is malformed, does not cover ``layers``, or
-            does not fit ``hidden_size``.
+        ValueError: If the checkpoint is malformed or does not fit ``hidden_size``.
     """
     metadata = _ProbeMetadata.model_validate_json(
         (checkpoint_dir / "probe_metadata.json").read_text()
     )
-    selected = metadata.layer_rule.used_layers if layers is None else layers
-    if len(set(selected)) != len(selected):
-        raise ValueError(f"probe layers {selected} contain duplicates.")
-    untrained = sorted(set(selected) - set(metadata.layers))
-    if untrained:
+    if (checkpoint_dir / "config.json").exists():
         raise ValueError(
-            f"{checkpoint_dir} has no probe for layers {untrained}; "
-            f"it was trained on layers {metadata.layers}."
+            f"{checkpoint_dir} holds a config.json of its own, as cross-layer probes "
+            "do; only per-layer linear probes are supported."
         )
-    return {
+    layer_dirs = sorted(path.name for path in checkpoint_dir.glob("layer_*"))
+    if layer_dirs != sorted(f"layer_{layer}" for layer in metadata.layers):
+        raise ValueError(
+            f"{checkpoint_dir} holds {layer_dirs}, which does not match the layers "
+            f"{metadata.layers} of its probe_metadata.json."
+        )
+    used_layers = set(metadata.layer_rule.used_layers)
+    if not used_layers <= set(metadata.layers):
+        raise ValueError(
+            f"{checkpoint_dir}: layer_rule.used_layers {sorted(used_layers)} names "
+            f"layers that are not among the trained layers {metadata.layers}."
+        )
+    # Unused layers are loaded too, so that a damaged checkpoint is always refused.
+    probes = {
         layer: _load_layer_probe(
             checkpoint_dir / f"layer_{layer}", hidden_size=hidden_size, device=device
         )
-        for layer in selected
+        for layer in metadata.layers
     }
+    return {layer: probe for layer, probe in probes.items() if layer in used_layers}
 
 
 def _load_layer_probe(
@@ -119,27 +114,21 @@ def _load_layer_probe(
     # Building the probe from the saved tensors, not through nn.Linear, keeps
     # weight initialization from advancing the policy's random state.
     saved = torch.load(layer_dir / "model.pt", map_location=device, weights_only=True)
-    if set(saved) != _STATE_KEYS:
-        raise ValueError(
-            f"{layer_dir}/model.pt holds {sorted(saved)}; expected {sorted(_STATE_KEYS)}."
-        )
-    state = {name: tensor.detach().float() for name, tensor in saved.items()}
+    shapes = {name: tuple(tensor.shape) for name, tensor in saved.items()}
     expected_shapes = {
         "linear.weight": (1, hidden_size),
         "linear.bias": (1,),
         "input_scale": (),
+        "input_mean": (),
+        # Calibration buffers every saved probe carries; the format's score ignores them.
+        "platt_A": (),
+        "platt_B": (),
     }
-    for name, expected in expected_shapes.items():
-        if state[name].shape != expected:
-            raise ValueError(
-                f"{layer_dir}/model.pt: {name} has shape {tuple(state[name].shape)}; "
-                f"expected {expected}."
-            )
-    if state["input_mean"].shape not in ((), (hidden_size,)):
+    if shapes != expected_shapes:
         raise ValueError(
-            f"{layer_dir}/model.pt: input_mean has shape "
-            f"{tuple(state['input_mean'].shape)}; expected () or ({hidden_size},)."
+            f"{layer_dir}/model.pt holds {shapes}; expected {expected_shapes}."
         )
+    state = {name: tensor.detach().float() for name, tensor in saved.items()}
 
     # 1.0 is the format's unset default, so the training normalizer was not saved.
     if (

@@ -52,6 +52,7 @@ def _capture(probes: dict[int, LinearProbe], positions: list[int]) -> ProbeLogit
     return ProbeLogitCapture(
         probes,
         positions=torch.tensor(positions),
+        is_valid=torch.ones(len(positions), dtype=torch.bool),
         seq_length=SEQ_LENGTH,
         micro_batch_size=MICRO_BATCH_SIZE,
         device=torch.device("cpu"),
@@ -70,14 +71,14 @@ def _num_hooks(layers: nn.ModuleList) -> int:
 
 @pytest.fixture
 def layers() -> nn.ModuleList:
-    """The second of two pipeline stages: global decoder blocks 3, 4 and 5."""
+    """The second of two pipeline stages: decoder layers number 4, 5 and 6."""
     return nn.ModuleList(
         [_DecoderLayer(number, returns_tuple=number != 5) for number in (4, 5, 6)]
     )
 
 
 def test_projects_each_rows_position_over_micro_batches(layers) -> None:
-    probes = {4: _probe(0), 5: _probe(1), 1: _probe(2)}
+    probes = {5: _probe(0), 6: _probe(1), 2: _probe(2)}
     positions = [5, 0, 2, 3, 1, 4]
     # Batch-first here, so that row i of the batch is batch[i].
     batch = torch.randn(len(positions), SEQ_LENGTH, HIDDEN_SIZE)
@@ -89,11 +90,11 @@ def test_projects_each_rows_position_over_micro_batches(layers) -> None:
             _run(layers, micro_batch.transpose(0, 1))
 
     probed = batch[torch.arange(len(positions)), positions]
-    # Block k's output has had the 1-based numbers of blocks 3..k added.
+    # Layer n's output has had the numbers 4..n added.
     expected = torch.stack(
         [
-            probes[4].logits(probed + 4 + 5),
-            probes[5].logits(probed + 4 + 5 + 6),
+            probes[5].logits(probed + 4 + 5),
+            probes[6].logits(probed + 4 + 5 + 6),
             torch.zeros(len(positions)),
         ]
     )
@@ -102,7 +103,7 @@ def test_projects_each_rows_position_over_micro_batches(layers) -> None:
 
 
 def test_holds_nothing_wider_than_one_value_per_row_and_layer(layers) -> None:
-    capture = _capture({4: _probe(0)}, [0, 1])
+    capture = _capture({5: _probe(0)}, [0, 1])
 
     with capture.capture_context(layers):
         _run(
@@ -117,7 +118,7 @@ def test_holds_nothing_wider_than_one_value_per_row_and_layer(layers) -> None:
 
 
 def test_removes_hooks_after_the_forward_and_after_an_error(layers) -> None:
-    probes = {3: _probe(0), 4: _probe(1)}
+    probes = {4: _probe(0), 5: _probe(1)}
 
     with _capture(probes, [0, 1]).capture_context(layers):
         assert _num_hooks(layers) == 2
@@ -140,7 +141,7 @@ def test_removes_hooks_after_the_forward_and_after_an_error(layers) -> None:
 )
 def test_rejects_other_hidden_state_layouts(layers, shape) -> None:
     with pytest.raises(ValueError, match="unpacked"):
-        with _capture({4: _probe(0)}, [0, 1]).capture_context(layers):
+        with _capture({5: _probe(0)}, [0, 1]).capture_context(layers):
             _run(layers, torch.zeros(shape))
 
 
@@ -148,7 +149,7 @@ def test_rejects_more_rows_than_the_batch_holds(layers) -> None:
     hidden_states = torch.zeros(SEQ_LENGTH, MICRO_BATCH_SIZE, HIDDEN_SIZE)
 
     with pytest.raises(RuntimeError, match="more than the 2 rows"):
-        with _capture({4: _probe(0)}, [0, 1]).capture_context(layers):
+        with _capture({5: _probe(0)}, [0, 1]).capture_context(layers):
             _run(layers, hidden_states)
             _run(layers, hidden_states)
 
@@ -156,4 +157,19 @@ def test_rejects_more_rows_than_the_batch_holds(layers) -> None:
 @pytest.mark.parametrize("positions", [[-1, 0], [0, SEQ_LENGTH]])
 def test_rejects_positions_outside_the_sequence(positions) -> None:
     with pytest.raises(ValueError, match="must lie in"):
-        _capture({4: _probe(0)}, positions)
+        _capture({5: _probe(0)}, positions)
+
+
+def test_rejects_a_boolean_position_mask() -> None:
+    with pytest.raises(TypeError, match="int64"):
+        _capture({5: _probe(0)}, [True, False])
+
+
+def test_counts_both_layers_that_share_a_number() -> None:
+    layers = nn.ModuleList([_DecoderLayer(5, returns_tuple=False) for _ in range(2)])
+    capture = _capture({5: _probe(0)}, [0, 1])
+
+    with capture.capture_context(layers):
+        _run(layers, torch.ones(SEQ_LENGTH, MICRO_BATCH_SIZE, HIDDEN_SIZE))
+
+    assert capture.row_counts.tolist() == [[2, 2]]

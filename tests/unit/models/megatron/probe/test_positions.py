@@ -12,37 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import re
-
-import pytest
 import torch
 
 from nemo_rl.models.megatron.probe.positions import select_probe_positions
 
 
-@pytest.mark.parametrize(
-    ("position", "expected"),
-    [("last_generated_token", [4, 5]), ("second_last_generated_token", [3, 2])],
-)
-def test_selects_generated_token_counted_from_the_end(position, expected) -> None:
+def test_selects_the_second_last_token_of_the_final_turn() -> None:
     token_mask = torch.tensor(
         [
             [0, 0, 1, 1, 1, 0, 0],  # one turn, then padding
-            [0, 1, 1, 0, 0, 1, 0],  # two turns around an environment message
+            [0, 1, 1, 0, 1, 1, 0],  # two turns around an environment message
+            [1, 1, 0, 0, 0, 0, 0],  # a turn that starts the row
+            [0, 0, 0, 0, 0, 1, 1],  # a turn that ends the row
         ]
     )
 
-    positions = select_probe_positions(token_mask, position)
+    positions, is_valid = select_probe_positions(token_mask)
 
-    assert positions.tolist() == expected
+    assert positions.dtype == torch.int64
+    assert positions.tolist() == [3, 4, 0, 5]
+    assert is_valid.all()
 
 
-@pytest.mark.parametrize(
-    ("position", "bad_rows"),
-    [("last_generated_token", [2]), ("second_last_generated_token", [1, 2])],
-)
-def test_rejects_rows_without_enough_generated_tokens(position, bad_rows) -> None:
-    token_mask = torch.tensor([[0, 1, 1], [0, 1, 0], [0, 0, 0]])
+def test_never_reads_a_turn_before_the_final_one() -> None:
+    token_mask = torch.tensor(
+        [
+            [0, 1, 1, 0, 0, 1, 0],  # a one-token final turn after a longer one
+            [0, 1, 0, 1, 0, 0, 0],  # only one-token turns
+            [1, 0, 0, 0, 0, 0, 0],  # one token that starts the row
+            [0, 0, 0, 0, 0, 0, 0],  # nothing generated
+            [0, 1, 1, 0, 0, 0, 0],
+        ]
+    )
 
-    with pytest.raises(ValueError, match=re.escape(f"rows {bad_rows} have fewer")):
-        select_probe_positions(token_mask, position)
+    positions, is_valid = select_probe_positions(token_mask)
+
+    assert is_valid.tolist() == [False, False, False, False, True]
+    assert positions[4] == 1
+    # Invalid rows are still indexed by the hook, so their index must be in range.
+    assert ((positions >= 0) & (positions < token_mask.shape[1])).all()

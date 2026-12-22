@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Project the probed token of each row to one logit per layer inside forward hooks."""
+"""Project the probed token of each row to one logit per layer inside forward hooks.
+
+Unlike the draft and distillation captures, this covers a whole batch and keeps no
+hidden states.
+"""
 
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -31,6 +35,8 @@ class ProbeLogitCapture:
         logits: ``[layers, B]`` float32, in batch order, zero for layers this
             stage does not own.
         row_counts: ``[layers, B]`` float32, how often this stage scored each row.
+        is_valid: ``[B]`` bool, the rows that have a token to probe. The logits of
+            the other rows are meaningless.
     """
 
     def __init__(
@@ -38,6 +44,7 @@ class ProbeLogitCapture:
         probes: dict[int, LinearProbe],
         *,
         positions: torch.Tensor,
+        is_valid: torch.Tensor,
         seq_length: int,
         micro_batch_size: int,
         device: torch.device,
@@ -45,12 +52,16 @@ class ProbeLogitCapture:
         """Prepare the capture of one batch.
 
         Args:
-            probes: The probe of each 0-based decoder block.
-            positions: ``[B]`` sequence index of the probed token of each row.
+            probes: The probe of each Megatron decoder layer, by ``layer_number``.
+            positions: ``[B]`` int64 sequence index of the probed token of each row.
+            is_valid: ``[B]`` bool mask of the rows that have a token to probe.
             seq_length: Padded sequence length the decoder runs at.
             micro_batch_size: Rows in each micro-batch.
             device: Device of the model and the probes.
         """
+        # Indexing with a bool tensor would select a mask instead of positions.
+        if positions.dtype != torch.int64:
+            raise TypeError(f"probe positions must be int64; got {positions.dtype}.")
         # A negative index would silently read from the end of the padded row.
         if positions.min() < 0 or positions.max() >= seq_length:
             raise ValueError(
@@ -62,6 +73,7 @@ class ProbeLogitCapture:
         self._seq_length = seq_length
         self._micro_batch_size = micro_batch_size
         self._micro_batch_rows = torch.arange(micro_batch_size, device=device)
+        self.is_valid = is_valid.to(device)
         self.logits = torch.zeros(
             len(probes), len(positions), dtype=torch.float32, device=device
         )
@@ -75,15 +87,13 @@ class ProbeLogitCapture:
             decoder_layers: This stage's layers, whose ``layer_number`` is the
                 1-based index in the whole model.
         """
-        probe_indices = {layer: index for index, layer in enumerate(self._probes)}
+        probe_indices = {number: index for index, number in enumerate(self._probes)}
         handles = []
         try:
             for layer in decoder_layers:
-                global_index = cast(int, layer.layer_number) - 1
-                if global_index in self._probes:
-                    hook = self._make_hook(
-                        self._probes[global_index], probe_indices[global_index]
-                    )
+                number = cast(int, layer.layer_number)
+                if number in self._probes:
+                    hook = self._make_hook(self._probes[number], probe_indices[number])
                     handles.append(layer.register_forward_hook(hook))
             yield
         finally:

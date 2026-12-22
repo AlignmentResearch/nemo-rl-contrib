@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import math
-
 import pytest
 import torch
 
@@ -37,7 +35,7 @@ def test_logits_match_hand_computation(normalization, expected) -> None:
         weight=torch.tensor([1.0, 2.0]),
         bias=torch.tensor(0.5),
         input_normalization=normalization,
-        input_mean=torch.tensor([1.0, 1.0]),
+        input_mean=torch.tensor(1.0),
         input_scale=torch.tensor(4.0),
     )
 
@@ -47,16 +45,34 @@ def test_logits_match_hand_computation(normalization, expected) -> None:
     assert logits.tolist() == pytest.approx(expected)
 
 
-def test_projects_bfloat16_inputs_in_float32() -> None:
+@pytest.mark.parametrize("autocast", [False, True])
+def test_projects_in_float32_inside_and_outside_autocast(autocast) -> None:
     probe = LinearProbe(
         weight=torch.full((256,), 1.001),
-        bias=torch.tensor(0.0),
+        bias=torch.tensor(-256.0),
         input_normalization="none",
         input_mean=torch.tensor(0.0),
         input_scale=torch.tensor(1.0),
     )
 
-    logit = probe.logits(torch.ones(1, 256, dtype=torch.bfloat16)).item()
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        logit = probe.logits(torch.ones(1, 256, dtype=torch.bfloat16))
 
-    # bfloat16 would round the weight to 1.0 and give 256.
-    assert math.isclose(logit, 256.256, rel_tol=1e-5)
+    # bfloat16 would round the weight to 1.0 and give a score of 0.5.
+    assert logit.dtype == torch.float32
+    assert logit.sigmoid().item() == pytest.approx(0.5636, abs=1e-4)
+
+
+@pytest.mark.parametrize("normalization", ["none", "l2", "centered_unit_norm"])
+def test_an_all_zero_hidden_state_has_no_logit(normalization) -> None:
+    probe = LinearProbe(
+        weight=torch.ones(2),
+        bias=torch.tensor(0.5),
+        input_normalization=normalization,
+        input_mean=torch.tensor(1.0),
+        input_scale=torch.tensor(4.0),
+    )
+
+    logits = probe.logits(torch.tensor([[0.0, 0.0], [0.0, 1.0]]))
+
+    assert logits.isnan().tolist() == [True, False]

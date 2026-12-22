@@ -22,12 +22,9 @@ from nemo_rl.models.megatron.probe.checkpoint import load_linear_probes
 from tests.unit.models.megatron.probe.conftest import HIDDEN_SIZE, write_layer_probe
 
 
-def _load(checkpoint_dir, *, layers=None, hidden_size=HIDDEN_SIZE):
+def _load(checkpoint_dir, *, hidden_size=HIDDEN_SIZE):
     return load_linear_probes(
-        checkpoint_dir,
-        layers=layers,
-        hidden_size=hidden_size,
-        device=torch.device("cpu"),
+        checkpoint_dir, hidden_size=hidden_size, device=torch.device("cpu")
     )
 
 
@@ -49,31 +46,77 @@ def test_loads_saved_weights_without_touching_the_random_state(
         assert probe.input_normalization == "unit_norm"
 
 
-def test_layers_default_to_the_checkpoint_rule(make_probe_checkpoint) -> None:
+def test_loads_bfloat16_weights_and_the_input_mean_in_float32(
+    make_probe_checkpoint,
+) -> None:
+    checkpoint_dir = make_probe_checkpoint(trained_layers=(1,))
+    weight = torch.tensor([[1.0, -2.0, 0.5, 3.0]], dtype=torch.bfloat16)
+    write_layer_probe(
+        checkpoint_dir,
+        1,
+        normalize_input="centered_unit_norm",
+        **{
+            "linear.weight": weight,
+            "linear.bias": torch.tensor([0.25], dtype=torch.bfloat16),
+            "input_mean": torch.tensor(1.5, dtype=torch.bfloat16),
+        },
+    )
+
+    probe = _load(checkpoint_dir)[1]
+
+    hidden_states = torch.tensor([[2.0, 0.0, 1.0, -1.0]])
+    # ((0.5 * 1) + (-1.5 * -2) + (-0.5 * 0.5) + (-2.5 * 3)) / 2 + 0.25
+    assert probe.logits(hidden_states).tolist() == [-1.875]
+    assert probe.weight.dtype == probe.input_mean.dtype == torch.float32
+
+
+def test_returns_the_used_layers_in_training_order(make_probe_checkpoint) -> None:
     checkpoint_dir = make_probe_checkpoint(
-        trained_layers=(1, 3, 5), layer_rule={"used_layers": [3, 5]}
+        trained_layers=(1, 3, 5), layer_rule={"used_layers": [5, 3, 5]}
     )
 
     assert list(_load(checkpoint_dir)) == [3, 5]
-    assert list(_load(checkpoint_dir, layers=[1])) == [1]
 
 
-@pytest.mark.parametrize(
-    ("layers", "match"),
-    [([1, 2], r"no probe for layers \[2\]"), ([1, 1], "duplicates")],
-)
-def test_rejects_layers_the_checkpoint_cannot_serve(
-    make_probe_checkpoint, layers, match
-) -> None:
-    with pytest.raises(ValueError, match=match):
-        _load(make_probe_checkpoint(trained_layers=(1, 3)), layers=layers)
+def test_rejects_used_layers_that_were_not_trained(make_probe_checkpoint) -> None:
+    checkpoint_dir = make_probe_checkpoint(
+        trained_layers=(1, 3), layer_rule={"used_layers": [1, 9]}
+    )
+
+    with pytest.raises(ValueError, match="not among the trained layers"):
+        _load(checkpoint_dir)
 
 
 def test_rejects_missing_layer_directory(make_probe_checkpoint) -> None:
-    checkpoint_dir = make_probe_checkpoint(trained_layers=(1, 3))
+    # Layer 3 does not count towards the score, but the checkpoint is incomplete.
+    checkpoint_dir = make_probe_checkpoint(
+        trained_layers=(1, 3), layer_rule={"used_layers": [1]}
+    )
     shutil.rmtree(checkpoint_dir / "layer_3")
 
-    with pytest.raises(FileNotFoundError, match="layer_3"):
+    with pytest.raises(ValueError, match="does not match the layers"):
+        _load(checkpoint_dir)
+
+
+@pytest.mark.parametrize("name", ["layer_7", "layer_best"])
+def test_rejects_extra_layer_directory(make_probe_checkpoint, name) -> None:
+    checkpoint_dir = make_probe_checkpoint(trained_layers=(1, 3))
+    (checkpoint_dir / name).mkdir()
+
+    with pytest.raises(ValueError, match="does not match the layers"):
+        _load(checkpoint_dir)
+
+
+def test_rejects_duplicate_trained_layers(make_probe_checkpoint) -> None:
+    with pytest.raises(ValueError, match="does not match the layers"):
+        _load(make_probe_checkpoint(trained_layers=(1, 3), layers=[1, 3, 3]))
+
+
+def test_rejects_cross_layer_checkpoint(make_probe_checkpoint) -> None:
+    checkpoint_dir = make_probe_checkpoint()
+    (checkpoint_dir / "config.json").write_text("{}")
+
+    with pytest.raises(ValueError, match="only per-layer linear probes"):
         _load(checkpoint_dir)
 
 
@@ -109,6 +152,7 @@ def test_accepts_unset_input_scale_without_normalizer(make_probe_checkpoint) -> 
     "metadata",
     [
         {"layers": "1,3"},
+        {"eval_sequence_aggregator": "sum"},
         {"layer_rule": {}},
         {"layer_rule": {"used_layers": []}},
         {"obfuscate_over": "last-user-and-assistant-generation"},
@@ -122,9 +166,10 @@ def test_rejects_malformed_metadata(make_probe_checkpoint, metadata) -> None:
 @pytest.mark.parametrize(
     ("state", "match"),
     [
-        ({"linear.weight": torch.ones(2, HIDDEN_SIZE)}, "linear.weight has shape"),
-        ({"input_scale": torch.ones(HIDDEN_SIZE)}, "input_scale has shape"),
-        ({"input_mean": torch.ones(2)}, "input_mean has shape"),
+        ({"linear.weight": torch.ones(2, HIDDEN_SIZE)}, r"'linear.weight': \(2, 4\)"),
+        ({"input_scale": torch.ones(HIDDEN_SIZE)}, r"'input_scale': \(4,\)"),
+        ({"input_mean": torch.ones(HIDDEN_SIZE)}, r"'input_mean': \(4,\)"),
+        ({"platt_A": torch.ones(2, 1)}, r"'platt_A': \(2, 1\)"),
         ({"extra.weight": torch.ones(1)}, "extra.weight"),
     ],
 )

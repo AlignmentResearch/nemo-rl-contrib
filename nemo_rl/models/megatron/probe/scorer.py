@@ -25,30 +25,71 @@ from megatron.core.parallel_state import (
 )
 from megatron.core.utils import unwrap_model
 from torch import nn
+from transformers import PretrainedConfig
 
 from nemo_rl.models.megatron.probe.capture import ProbeLogitCapture
 from nemo_rl.models.megatron.probe.checkpoint import load_linear_probes
 from nemo_rl.models.megatron.probe.config import ProbeConfig
+from nemo_rl.models.megatron.probe.decoder_blocks import block_output_layer_numbers
+from nemo_rl.models.megatron.probe.positions import select_probe_positions
 
 
 class ProbeScorer:
     """Frozen linear probes held by a policy worker, outside its model and optimizer."""
 
-    def __init__(self, config: ProbeConfig, *, hidden_size: int, device: torch.device):
-        self._device = device
-        self._probes = load_linear_probes(
+    def __init__(
+        self,
+        config: ProbeConfig,
+        *,
+        model: nn.Module,
+        hf_config: PretrainedConfig,
+        device: torch.device,
+    ):
+        """Load the probes and find their layers. Collective over pipeline stages.
+
+        Args:
+            config: The enabled ``policy.megatron_cfg.probe`` block.
+            model: This pipeline stage's (possibly wrapped) model.
+            hf_config: Config of the Hugging Face model the policy was converted from.
+            device: Device of the model.
+
+        Raises:
+            FileNotFoundError: If a file of the checkpoint is missing.
+            ValueError: If the checkpoint is malformed or does not fit the model.
+        """
+        decoder = unwrap_model(model).decoder
+        layer_numbers = [layer.layer_number for layer in decoder.layers]
+        probes = load_linear_probes(
             Path(config.checkpoint_dir),
-            layers=config.layers,
-            hidden_size=hidden_size,
+            hidden_size=decoder.config.hidden_size,
             device=device,
         )
+        num_layers = _sum_over_pipeline_stages(
+            torch.tensor(len(layer_numbers), device=device)
+        )
+        probed_numbers = block_output_layer_numbers(
+            probes, hf_config=hf_config, num_megatron_layers=int(num_layers)
+        )
+        num_owners = _sum_over_pipeline_stages(
+            torch.tensor(
+                [layer_numbers.count(number) for number in probed_numbers],
+                device=device,
+            )
+        ).tolist()
+        if any(count != 1 for count in num_owners):
+            raise ValueError(
+                "Each probed layer must exist once in the whole model; copies by "
+                f"layer_number: {dict(zip(probed_numbers, num_owners))}."
+            )
+        self._device = device
+        self._probes = dict(zip(probed_numbers, probes.values()))
 
     @contextmanager
     def capture(
         self,
         model: nn.Module,
         *,
-        positions: torch.Tensor,
+        token_mask: torch.Tensor,
         seq_length: int,
         micro_batch_size: int,
     ) -> Iterator[ProbeLogitCapture]:
@@ -56,17 +97,19 @@ class ProbeScorer:
 
         Args:
             model: This pipeline stage's (possibly wrapped) model.
-            positions: ``[B]`` sequence index of the probed token of each row, in
-                the order the micro-batch iterator yields the rows.
+            token_mask: ``[B, S]`` mask of the generated tokens, with rows in the order
+                the micro-batch iterator yields them.
             seq_length: Padded sequence length the decoder runs at.
             micro_batch_size: Rows in each micro-batch.
 
         Yields:
             The capture to pass to :meth:`scores` once the forward has finished.
         """
+        positions, is_valid = select_probe_positions(token_mask)
         capture = ProbeLogitCapture(
             self._probes,
             positions=positions,
+            is_valid=is_valid,
             seq_length=seq_length,
             micro_batch_size=micro_batch_size,
             device=self._device,
@@ -81,11 +124,12 @@ class ProbeScorer:
             capture: This stage's capture of a finished forward.
 
         Returns:
-            ``[B]`` float32 scores in batch order, the same on every stage.
+            ``[B]`` float32 scores in batch order, the same on every stage. Rows without
+            a token to probe are NaN.
 
         Raises:
             RuntimeError: If any layer did not score every row on exactly one stage.
-            ValueError: If a probed hidden state gave a non-finite logit.
+            ValueError: If the logit of a valid row is not finite.
         """
         logits, row_counts = _sum_over_pipeline_stages(
             torch.stack([capture.logits, capture.row_counts])
@@ -93,19 +137,22 @@ class ProbeScorer:
         scored_once = (row_counts == 1).all(dim=1).tolist()
         if not all(scored_once):
             counts = {
-                layer: sorted(set(layer_counts.int().tolist()))
-                for layer, layer_counts, once in zip(
+                number: sorted(set(layer_counts.int().tolist()))
+                for number, layer_counts, once in zip(
                     self._probes, row_counts, scored_once
                 )
                 if not once
             }
             raise RuntimeError(
                 "Each probed layer must score every row on exactly one pipeline "
-                f"stage; times each row was scored, by layer: {counts}."
+                f"stage; times each row was scored, by layer_number: {counts}."
             )
-        if not logits.isfinite().all():
-            raise ValueError("A probe logit is not finite.")
-        return logits.sigmoid().mean(dim=0)
+        if not logits[:, capture.is_valid].isfinite().all():
+            raise ValueError(
+                "A probe logit is not finite: a probed hidden state is non-finite or "
+                "all zero."
+            )
+        return logits.sigmoid().mean(dim=0).masked_fill(~capture.is_valid, torch.nan)
 
 
 def _sum_over_pipeline_stages(tensor: torch.Tensor) -> torch.Tensor:

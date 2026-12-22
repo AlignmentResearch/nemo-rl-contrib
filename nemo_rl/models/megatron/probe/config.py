@@ -17,11 +17,9 @@
 The driver reads this module, so it imports no backend.
 """
 
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, Field, NonNegativeInt
-
-ProbePosition = Literal["last_generated_token", "second_last_generated_token"]
+from pydantic import BaseModel
 
 
 class ProbeConfigDisabled(BaseModel, extra="allow"):
@@ -34,11 +32,6 @@ class ProbeConfig(BaseModel, extra="forbid"):
     """``policy.megatron_cfg.probe``: score each rollout with frozen linear probes."""
 
     enabled: Literal[True]
-    # Directory holding probe_metadata.json and one layer_<L>/ per probed layer.
+    # Directory, readable on every policy worker, that holds probe_metadata.json and
+    # one layer_<L>/ per trained layer. It also decides which token and layers are read.
     checkpoint_dir: str
-    # 0-based decoder blocks whose sigmoids are averaged into the score. None
-    # reads the checkpoint's own layer_rule.used_layers.
-    layers: Annotated[list[NonNegativeInt], Field(min_length=1)] | None = None
-    # The one token read per rollout. Published linear probes are trained on the
-    # token before end-of-turn: the second-last one if the rollout ended its turn.
-    position: ProbePosition = "second_last_generated_token"

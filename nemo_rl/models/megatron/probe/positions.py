@@ -12,42 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pick the one token per rollout that the probe reads. Runs on the driver."""
+"""Pick the one token per rollout that the probe reads."""
 
 import torch
 
-from nemo_rl.models.megatron.probe.config import ProbePosition
-
-_GENERATED_TOKENS_FROM_END: dict[ProbePosition, int] = {
-    "last_generated_token": 1,
-    "second_last_generated_token": 2,
-}
-
 
 def select_probe_positions(
-    token_mask: torch.Tensor, position: ProbePosition
-) -> torch.Tensor:
-    """Return the sequence index of the probed token of each row.
+    token_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Find the second-last token of each row's final generated turn.
 
     Args:
         token_mask: ``[B, S]`` mask that is nonzero on generated tokens.
-        position: Which generated token to read.
 
     Returns:
-        ``[B]`` int64 indices into the sequence dimension.
-
-    Raises:
-        ValueError: If a row has too few generated tokens to hold the position.
+        ``[B]`` int64 sequence indices, and a ``[B]`` bool mask of the rows that have
+        such a token. A row whose final turn is shorter gets an arbitrary valid index.
     """
-    from_end = _GENERATED_TOKENS_FROM_END[position]
     generated = token_mask.bool()
-    generated_from_here = generated.flip(1).cumsum(dim=1).flip(1)
-    selected = generated & (generated_from_here == from_end)
-    has_position = selected.any(dim=1)
-    if not has_position.all():
-        rows = (~has_position).nonzero().flatten().tolist()
-        raise ValueError(
-            f"probe position {position!r} needs at least {from_end} generated "
-            f"token(s) per row; rows {rows} have fewer."
-        )
-    return selected.int().argmax(dim=1)
+    rows = torch.arange(len(generated), device=generated.device)
+    # argmax returns the first maximum, so on the flipped mask it finds the last token.
+    last = generated.shape[1] - 1 - generated.flip(1).int().argmax(dim=1)
+    positions = (last - 1).clamp(min=0)
+    # A gap before the last token means the second-last one belongs to an earlier turn.
+    is_valid = (last > 0) & generated[rows, positions]
+    return positions, is_valid
