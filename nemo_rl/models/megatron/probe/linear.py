@@ -14,7 +14,7 @@
 
 """A frozen linear probe over the hidden states of one decoder layer."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -40,20 +40,25 @@ class LinearProbe:
     input_mean: torch.Tensor
     input_scale: torch.Tensor
 
-    def logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Project ``[rows, hidden_size]`` hidden states to ``[rows]`` float32 logits.
+    def to(self, device: torch.device) -> "LinearProbe":
+        """Return a copy whose tensors are on ``device``."""
+        return replace(
+            self,
+            weight=self.weight.to(device),
+            bias=self.bias.to(device),
+            input_mean=self.input_mean.to(device),
+            input_scale=self.input_scale.to(device),
+        )
 
-        An all-zero row gives NaN: the checkpoint format treats it as padding.
-        """
+    def logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project ``[rows, hidden_size]`` hidden states to ``[rows]`` float32 logits."""
         # Megatron can run the forward under autocast, which would project in bfloat16.
         with torch.autocast(hidden_states.device.type, enabled=False):
             inputs = hidden_states.float()
-            is_padding = (inputs == 0).all(dim=-1)
             if self.input_normalization == "l2":
                 inputs = inputs / (inputs.norm(dim=-1, keepdim=True) + 1e-8)
             elif self.input_normalization == "unit_norm":
                 inputs = inputs / self.input_scale
             elif self.input_normalization == "centered_unit_norm":
                 inputs = (inputs - self.input_mean) / self.input_scale
-            logits = inputs @ self.weight + self.bias
-            return logits.masked_fill(is_padding, torch.nan)
+            return inputs @ self.weight + self.bias

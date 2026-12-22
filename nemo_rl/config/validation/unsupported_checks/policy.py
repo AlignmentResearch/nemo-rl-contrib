@@ -23,10 +23,8 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
     get_policy_configs,
-    get_probe_config,
     is_automodel_enabled,
     is_megatron_enabled,
-    is_probe_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -104,11 +102,11 @@ def _check_automodel(
             )
 
     # probe
-    if is_probe_enabled(get_probe_config(megatron)):
+    if megatron is not None and megatron.get("probe") is not None:
         raise_unsupported_feature(
             feature=f"{path}.megatron_cfg.probe",
             condition=f"using Automodel for {path}",
-            suggestion=f"use the Megatron backend or set {path}.megatron_cfg.probe.enabled=false.",
+            suggestion=f"use the Megatron backend or set {path}.megatron_cfg.probe=null.",
         )
 
     # sft v2 policy backend
@@ -294,17 +292,15 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
             )
 
     # probe
-    if is_probe_enabled(get_probe_config(megatron)):
+    if megatron.get("probe") is not None:
         # only the policy pass of GRPO asks for scores and logs them
         if entrypoint != EntryPoint.GRPO or path != "policy":
             raise_unsupported_feature(
                 feature=f"{path}.megatron_cfg.probe",
-                condition=f"using {entrypoint.value}",
-                suggestion="enable the probe only under policy with a legacy GRPO entrypoint such as run_grpo.py.",
+                suggestion="set the probe only under policy, with a legacy GRPO entrypoint such as run_grpo.py.",
             )
 
         # The probe indexes [sequence, batch, hidden] layer outputs in batch order.
-        tp_enabled = megatron["tensor_model_parallel_size"] > 1
         unsupported_probe_options = [
             name
             for name, enabled in (
@@ -317,10 +313,9 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                     f"{path}.megatron_cfg.context_parallel_size > 1",
                     megatron["context_parallel_size"] > 1,
                 ),
-                (f"{path}.megatron_cfg.tensor_model_parallel_size > 1", tp_enabled),
                 (
-                    f"{path}.megatron_cfg.sequence_parallel",
-                    tp_enabled and megatron["sequence_parallel"],
+                    f"{path}.megatron_cfg.tensor_model_parallel_size > 1",
+                    megatron["tensor_model_parallel_size"] > 1,
                 ),
                 # Replaying a layer's graph skips its forward hooks.
                 (
@@ -335,7 +330,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
             raise_unsupported_feature(
                 feature=", ".join(unsupported_probe_options),
                 condition=f"using {path}.megatron_cfg.probe",
-                suggestion=f"disable these options or set {path}.megatron_cfg.probe.enabled=false.",
+                suggestion=f"disable these options or set {path}.megatron_cfg.probe=null.",
             )
 
     # use_fused_linear_logprobs

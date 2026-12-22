@@ -25,7 +25,11 @@ import torch
 from torch import nn
 from transformers import LlamaConfig, PretrainedConfig, Qwen3_5TextConfig
 
-from tests.unit.models.megatron.probe.conftest import HIDDEN_SIZE
+from tests.unit.models.megatron.probe.conftest import (
+    HIDDEN_SIZE,
+    write_layer_probe,
+    write_probe_checkpoint,
+)
 
 pytestmark = pytest.mark.mcore
 
@@ -49,7 +53,9 @@ class _Stage(nn.Module):
     def __init__(self, layer_numbers: Sequence[int]):
         super().__init__()
         self.decoder = nn.Module()
-        self.decoder.config = SimpleNamespace(hidden_size=HIDDEN_SIZE)
+        self.decoder.config = SimpleNamespace(
+            hidden_size=HIDDEN_SIZE, cuda_graph_impl="none"
+        )
         self.decoder.layers = nn.ModuleList(map(_DecoderLayer, layer_numbers))
 
     def forward(self, hidden_states):
@@ -59,11 +65,13 @@ class _Stage(nn.Module):
 
 
 class _TwoStageGroup:
-    """Runs two pipeline stages in threads whose ``all_reduce`` waits for the other."""
+    """Runs two pipeline stages in threads whose collectives wait for each other."""
 
     def __init__(self):
         self._barrier = threading.Barrier(2, timeout=10)
+        self._rank = threading.local()
         self._tensors: list[torch.Tensor] = []
+        self._payload: list[Any] = []
 
     def _all_reduce(self, tensor: torch.Tensor, group: str) -> None:
         assert group == "pp-group"
@@ -72,23 +80,47 @@ class _TwoStageGroup:
         tensor.copy_(self._tensors[-1] + self._tensors[-2])
         self._barrier.wait()
 
+    def _broadcast_object_list(self, objects: list[Any], src: int) -> None:
+        if self._rank.value == src:
+            self._payload = objects
+        self._barrier.wait()
+        objects[:] = self._payload
+        self._barrier.wait()
+
     def run(self, stage_fns: Sequence[Callable[[], Any]]) -> list[Any]:
         """Return what each stage returns, or the exception it raises."""
+
+        def run_stage(rank: int) -> Any:
+            self._rank.value = rank
+            return stage_fns[rank]()
+
         with (
             patch(f"{SCORER}.get_pipeline_model_parallel_world_size", return_value=2),
             patch(
                 f"{SCORER}.get_pipeline_model_parallel_group", return_value="pp-group"
             ),
-            patch(f"{SCORER}.torch.distributed.all_reduce", self._all_reduce),
+            patch.multiple(
+                f"{SCORER}.torch.distributed",
+                all_reduce=self._all_reduce,
+                broadcast_object_list=self._broadcast_object_list,
+                get_rank=lambda: self._rank.value,
+            ),
             ThreadPoolExecutor(max_workers=2) as executor,
         ):
-            futures = [executor.submit(stage_fn) for stage_fn in stage_fns]
+            futures = [executor.submit(run_stage, rank) for rank in range(2)]
             return [future.exception() or future.result() for future in futures]
 
 
 @pytest.fixture(autouse=True)
 def _single_stage():
-    with patch(f"{SCORER}.get_pipeline_model_parallel_world_size", return_value=1):
+    with (
+        patch(f"{SCORER}.get_pipeline_model_parallel_world_size", return_value=1),
+        patch.multiple(
+            f"{SCORER}.torch.distributed",
+            get_rank=lambda: 0,
+            broadcast_object_list=lambda objects, src: None,
+        ),
+    ):
         yield
 
 
@@ -121,7 +153,7 @@ def _score(
     from nemo_rl.models.megatron.probe.scorer import ProbeScorer
 
     scorer = ProbeScorer(
-        ProbeConfig(enabled=True, checkpoint_dir=str(checkpoint_dir)),
+        ProbeConfig(checkpoint_dir=str(checkpoint_dir)),
         model=model,
         hf_config=hf_config,
         device=torch.device("cpu"),
@@ -311,11 +343,10 @@ def test_rejects_rows_no_hook_scored(
         )
 
 
-@pytest.mark.parametrize("value", [float("nan"), 0.0])
 def test_rejects_a_valid_row_without_a_finite_logit(
-    make_probe_checkpoint, hidden_states, probe_mask, value
+    make_probe_checkpoint, hidden_states, probe_mask
 ) -> None:
-    hidden_states[POSITIONS[2], 2] = value
+    hidden_states[POSITIONS[2], 2] = float("nan")
 
     with pytest.raises(ValueError, match="not finite"):
         _score(
@@ -324,4 +355,72 @@ def test_rejects_a_valid_row_without_a_finite_logit(
             hidden_states,
             probe_mask,
             hf_config=LlamaConfig(num_hidden_layers=4),
+        )
+
+
+def test_every_rank_scores_with_the_checkpoint_of_rank_0(
+    tmp_path, hidden_states, probe_mask
+) -> None:
+    checkpoint_dirs = [tmp_path / "rank_0", tmp_path / "rank_1"]
+    for checkpoint_dir in checkpoint_dirs:
+        checkpoint_dir.mkdir()
+        write_probe_checkpoint(checkpoint_dir, trained_layers=(1, 3))
+    # Each stage owns one probed layer, so a different copy would change the mean.
+    write_layer_probe(
+        checkpoint_dirs[1], 3, normalize_input="none", **{"linear.bias": torch.ones(1)}
+    )
+    stage_inputs = [hidden_states, _Stage([1, 2])(hidden_states)]
+
+    results = _TwoStageGroup().run(
+        [
+            lambda rank=rank, numbers=numbers: _score(
+                checkpoint_dirs[rank],
+                _Stage(numbers),
+                stage_inputs[rank],
+                probe_mask,
+                hf_config=LlamaConfig(num_hidden_layers=4),
+            )
+            for rank, numbers in enumerate([[1, 2], [3, 4]])
+        ]
+    )
+
+    expected = _expected_scores(checkpoint_dirs[0], hidden_states, {1: 2, 3: 24})
+    for scores in results:
+        torch.testing.assert_close(scores, expected)
+
+
+def test_every_rank_fails_when_rank_0_cannot_load(
+    tmp_path, hidden_states, probe_mask
+) -> None:
+    errors = _TwoStageGroup().run(
+        [
+            lambda: _score(
+                tmp_path / "missing",
+                _Stage([1, 2]),
+                hidden_states,
+                probe_mask,
+                hf_config=LlamaConfig(num_hidden_layers=4),
+            )
+        ]
+        * 2
+    )
+
+    for error in errors:
+        with pytest.raises(ValueError, match="Rank 0 could not load .*FileNotFound"):
+            raise error
+
+
+def test_rejects_a_model_built_with_cuda_graphs(
+    make_probe_checkpoint, hidden_states, probe_mask
+) -> None:
+    model = _Stage([1, 2])
+    model.decoder.config.cuda_graph_impl = "local"
+
+    with pytest.raises(ValueError, match="cuda_graph_impl='local'"):
+        _score(
+            make_probe_checkpoint(trained_layers=(1,)),
+            model,
+            hidden_states,
+            probe_mask,
+            hf_config=LlamaConfig(num_hidden_layers=2),
         )

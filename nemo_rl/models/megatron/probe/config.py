@@ -17,21 +17,12 @@
 The driver reads this module, so it imports no backend.
 """
 
-from typing import Literal
-
 from pydantic import BaseModel
-
-
-class ProbeConfigDisabled(BaseModel, extra="allow"):
-    """A disabled ``policy.megatron_cfg.probe`` block; its other keys are kept unread."""
-
-    enabled: Literal[False]
 
 
 class ProbeConfig(BaseModel, extra="forbid"):
     """``policy.megatron_cfg.probe``: score each rollout with frozen linear probes."""
 
-    enabled: Literal[True]
-    # Directory, readable on every policy worker, that holds probe_metadata.json and
-    # one layer_<L>/ per trained layer. It also decides which token and layers are read.
+    # Directory that holds probe_metadata.json and one layer_<L>/ per trained layer.
+    # It also decides which token and layers are read.
     checkpoint_dir: str

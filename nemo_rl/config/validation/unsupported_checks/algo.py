@@ -22,12 +22,10 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
     get_policy_config,
-    get_probe_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
-    is_probe_enabled,
     is_validation_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -58,6 +56,27 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     megatron = policy.get("megatron_cfg") if policy else None
     megatron_enabled = is_megatron_enabled(megatron)
+
+    # probe on non-colocated teachers, whose overrides end up in their megatron_cfg
+    if opd_enabled and opd.non_colocated_teachers is not None:
+        teachers = opd.non_colocated_teachers
+        path = "on_policy_distillation.non_colocated_teachers"
+        for name, teacher in (
+            ("default_teacher_cfg", teachers.default_teacher_cfg),
+            *(
+                (f"teacher_overrides.{k}", v)
+                for k, v in teachers.teacher_overrides.items()
+            ),
+        ):
+            overrides = {
+                **(teacher.model_extra or {}),
+                **(teacher.megatron_cfg_overrides or {}),
+            }
+            if overrides.get("probe") is not None:
+                raise_unsupported_feature(
+                    feature=f"a probe in {path}.{name}",
+                    suggestion="set the probe only under policy.megatron_cfg.",
+                )
 
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
@@ -169,13 +188,15 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         )
 
     # probe
-    if is_probe_enabled(get_probe_config(megatron)) and is_async_grpo_enabled(
-        config, entrypoint=EntryPoint.GRPO
+    if (
+        megatron is not None
+        and megatron.get("probe") is not None
+        and is_async_grpo_enabled(config, entrypoint=EntryPoint.GRPO)
     ):
         raise_unsupported_feature(
             feature="policy.megatron_cfg.probe",
             condition="using async GRPO",
-            suggestion="set grpo.async_grpo.enabled=false or policy.megatron_cfg.probe.enabled=false.",
+            suggestion="set grpo.async_grpo.enabled=false or policy.megatron_cfg.probe=null.",
         )
 
     # agent_overrides

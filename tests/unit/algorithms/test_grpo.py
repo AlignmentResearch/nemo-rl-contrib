@@ -6420,10 +6420,10 @@ def test_grpo_train_logs_probe_scores(
         )
         return _run_grpo_train_step_on_batch(mock_grpo_components, grpo_train, batch)
 
+    megatron_cfg = {"probe": None}
+    mock_grpo_components["master_config"].policy["megatron_cfg"] = megatron_cfg
     unprobed_train_data = train_step()
-    mock_grpo_components["master_config"].policy["megatron_cfg"] = {
-        "probe": ProbeConfig(enabled=True, checkpoint_dir="/probe")
-    }
+    megatron_cfg["probe"] = ProbeConfig(checkpoint_dir="/probe")
     logger = mock_grpo_components["logger"]
     logger.reset_mock()
     train_data = train_step()

@@ -40,9 +40,8 @@ CONFIGS_DIR = Path(__file__).resolve().parents[4] / "examples" / "configs"
 register_omegaconf_resolvers()
 
 
-def _enable_probe(path: str) -> list[str]:
-    probe = f"{path}.megatron_cfg.probe"
-    return [f"{probe}.enabled=true", f"++{probe}.checkpoint_dir=/probe"]
+PROBE = "{checkpoint_dir: /probe}"
+TEACHERS = "on_policy_distillation.non_colocated_teachers"
 
 
 def _validate(
@@ -64,7 +63,7 @@ def _validate_grpo_with_probe(*overrides: str) -> None:
     _validate(
         "grpo_math_1B_megatron.yaml",
         [
-            *_enable_probe("policy"),
+            f"policy.megatron_cfg.probe={PROBE}",
             # Packing is on in the base config.
             "policy.sequence_packing.enabled=false",
             *overrides,
@@ -93,13 +92,6 @@ def test_accepts_the_probe_in_synchronous_grpo(pipeline_size) -> None:
         (
             ["policy.megatron_cfg.tensor_model_parallel_size=2"],
             "policy.megatron_cfg.tensor_model_parallel_size",
-        ),
-        (
-            [
-                "policy.megatron_cfg.tensor_model_parallel_size=2",
-                "policy.megatron_cfg.sequence_parallel=true",
-            ],
-            "policy.megatron_cfg.sequence_parallel",
         ),
         (
             ["policy.megatron_cfg.cuda_graph_impl=local"],
@@ -162,8 +154,7 @@ def test_rejects_the_probe_where_nothing_logs_it(
 ) -> None:
     probe = f"{path}.megatron_cfg.probe"
     overrides = [
-        f"++{probe}.enabled=true",
-        f"++{probe}.checkpoint_dir=/probe",
+        f"++{probe}={PROBE}",
         # Some of these configs default to Automodel.
         f"++{path}.megatron_cfg.enabled=true",
         f"++{path}.automodel_cfg.enabled=false",
@@ -181,9 +172,29 @@ def test_rejects_the_probe_in_the_reward_model_environment() -> None:
             "grpo_math_1B_megatron.yaml",
             [
                 "++env.reward_model=${policy}",
-                *_enable_probe("policy"),
+                f"policy.megatron_cfg.probe={PROBE}",
                 "policy.sequence_packing.enabled=false",
             ],
+            entrypoint=EntryPoint.GRPO,
+            config_type=GRPOMasterConfig,
+        )
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "default_teacher_cfg.megatron_cfg_overrides.probe",
+        # Unknown keys of these blocks join megatron_cfg_overrides.
+        "default_teacher_cfg.probe",
+        "teacher_overrides.math.megatron_cfg_overrides.probe",
+    ],
+)
+def test_rejects_the_probe_on_a_non_colocated_teacher(key, monkeypatch) -> None:
+    monkeypatch.setenv("HF_HOME", "/hf")  # The recipe's data paths interpolate it.
+    with pytest.raises(ValueError, match=r"a probe in .*non_colocated_teachers"):
+        _validate(
+            "recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml",
+            [f"++{TEACHERS}.{key}={PROBE}"],
             entrypoint=EntryPoint.GRPO,
             config_type=GRPOMasterConfig,
         )

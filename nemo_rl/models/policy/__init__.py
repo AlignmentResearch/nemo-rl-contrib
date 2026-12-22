@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 
 from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.models.generation.interfaces import GenerationConfig
-from nemo_rl.models.megatron.probe.config import ProbeConfig, ProbeConfigDisabled
+from nemo_rl.models.megatron.probe.config import ProbeConfig
 from nemo_rl.models.policy.draft_config import (
     DFlashDraftConfig,
     DraftConfig,
@@ -396,8 +396,6 @@ def provider_override_allowed(megatron_cfg: Any, key: str) -> bool:
 # Type exists to be lax if not specified
 class MegatronConfigDisabled(TypedDict):
     enabled: Literal[False]
-    # Typed here too, so that validation can reject a probe on another backend.
-    probe: NotRequired[ProbeConfig | ProbeConfigDisabled]
 
 
 class MegatronCheckpointConfig(TypedDict, total=False):
@@ -679,8 +677,8 @@ class MegatronConfig(TypedDict):
     # flag to enable zero train/gen KL with generation.backend='megatron'.
     zero_train_gen_mismatch: NotRequired[bool]
     # Score each rollout with frozen linear probes during the policy log-probability
-    # pass and log the scores. Synchronous GRPO only; disabled when absent.
-    probe: NotRequired[ProbeConfig | ProbeConfigDisabled]
+    # pass and log the scores. Synchronous GRPO only; null disables it.
+    probe: NotRequired[ProbeConfig | None]
 
 
 DRAFT_ALGOS = ("eagle3", *BLOCK_DRAFT_ALGOS)

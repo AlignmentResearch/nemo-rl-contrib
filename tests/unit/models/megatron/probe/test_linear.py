@@ -61,18 +61,3 @@ def test_projects_in_float32_inside_and_outside_autocast(autocast) -> None:
     # bfloat16 would round the weight to 1.0 and give a score of 0.5.
     assert logit.dtype == torch.float32
     assert logit.sigmoid().item() == pytest.approx(0.5636, abs=1e-4)
-
-
-@pytest.mark.parametrize("normalization", ["none", "l2", "centered_unit_norm"])
-def test_an_all_zero_hidden_state_has_no_logit(normalization) -> None:
-    probe = LinearProbe(
-        weight=torch.ones(2),
-        bias=torch.tensor(0.5),
-        input_normalization=normalization,
-        input_mean=torch.tensor(1.0),
-        input_scale=torch.tensor(4.0),
-    )
-
-    logits = probe.logits(torch.tensor([[0.0, 0.0], [0.0, 1.0]]))
-
-    assert logits.isnan().tolist() == [True, False]

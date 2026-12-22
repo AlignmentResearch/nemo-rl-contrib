@@ -76,7 +76,6 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
-from nemo_rl.config.utils import get_probe_config, is_probe_enabled
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -1117,19 +1116,8 @@ class MegatronPolicyWorkerImpl(
             self._disable_forward_pre_hook_until_next_train_step()
 
         # Teacher and generation workers copy this config but are never probed.
-        probe_config = get_probe_config(config["megatron_cfg"])
-        if init_optimizer and is_probe_enabled(probe_config):
-            if processor is not None:
-                raise ValueError(
-                    "policy.megatron_cfg.probe supports text-only training; this "
-                    "entrypoint trains with a multimodal processor."
-                )
-            self._probe_scorer = ProbeScorer(
-                probe_config,
-                model=self.model,
-                hf_config=self.megatron_bridge.hf_pretrained.config,
-                device=torch.device("cuda", local_rank),
-            )
+        if init_optimizer:
+            self._init_probe_scorer()
 
         # Whether the model packs sequences + CP-shards inside its own forward
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
@@ -1234,6 +1222,23 @@ class MegatronPolicyWorkerImpl(
             label="init_complete", worker_type="MegatronPolicyWorker"
         )
         self._maybe_enable_manual_gc()
+
+    def _init_probe_scorer(self) -> None:
+        """Set up ``policy.megatron_cfg.probe``, if it is set. Collective over all ranks."""
+        probe_config = self.cfg["megatron_cfg"].get("probe")
+        if probe_config is None:
+            return
+        if self.processor is not None:
+            raise ValueError(
+                "policy.megatron_cfg.probe supports text-only training; this "
+                "entrypoint trains with a multimodal processor."
+            )
+        self._probe_scorer = ProbeScorer(
+            probe_config,
+            model=self.model,
+            hf_config=self.megatron_bridge.hf_pretrained.config,
+            device=torch.device("cuda"),
+        )
 
     def enable_forward_pre_hook(self):
         assert isinstance(self.model, DistributedDataParallel)
@@ -2852,7 +2857,7 @@ class MegatronPolicyWorkerImpl(
           other ranks get an empty BatchedDataDict.
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
-          With ``return_probe_scores``, the leader also gets "probe_scores" with shape [batch_size].
+          With ``return_probe_scores``, the same ranks also get "probe_scores" with shape [batch_size].
         """
         self.timer.start("get_logprobs")
         no_grad = torch.no_grad()
@@ -2960,7 +2965,10 @@ class MegatronPolicyWorkerImpl(
         self.timer.stop("get_logprobs")
 
         if keep_on_gpu:
-            return BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+            result = BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+            if probe_scores is not None:
+                result["probe_scores"] = probe_scores
+            return result
         # Only the model-parallel replica leader is consumed by the driver.
         if not self._is_replica_leader():
             return BatchedDataDict[LogprobOutputSpec]()

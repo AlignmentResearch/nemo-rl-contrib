@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
+
 import pytest
 import torch
 from torch import nn
@@ -105,18 +107,27 @@ def test_projects_each_rows_position_over_micro_batches(layers) -> None:
     assert capture.row_counts.tolist() == [[1] * 6, [1] * 6, [0] * 6]
 
 
-def test_holds_nothing_wider_than_one_value_per_row_and_layer(layers) -> None:
-    capture = _capture({5: _probe(0)}, [0, 1])
+def test_keeps_no_hidden_states() -> None:
+    seq_length = 10_000
+    layers = nn.ModuleList([_DecoderLayer(1, returns_tuple=True)])
+    capture = ProbeLogitCapture(
+        {1: _probe(0)},
+        probe_mask=torch.ones(MICRO_BATCH_SIZE, seq_length),
+        seq_length=seq_length,
+        micro_batch_size=MICRO_BATCH_SIZE,
+        device=torch.device("cpu"),
+    )
+    hidden_states = torch.randn(
+        seq_length, MICRO_BATCH_SIZE, HIDDEN_SIZE, requires_grad=True
+    )
 
     with capture.capture_context(layers):
-        _run(
-            layers,
-            torch.randn(SEQ_LENGTH, MICRO_BATCH_SIZE, HIDDEN_SIZE, requires_grad=True),
-        )
+        _run(layers, hidden_states)
 
-    held = [value for value in vars(capture).values() if torch.is_tensor(value)]
-    assert max(tensor.untyped_storage().nbytes() for tensor in held) <= 2 * 8
-    assert capture.logits.shape == (1, 2)
+    # Saving follows containers and views, and writes the whole storage of each tensor.
+    held = io.BytesIO()
+    torch.save(vars(capture), held)
+    assert held.tell() < hidden_states.nbytes / 10
     assert not capture.logits.requires_grad
 
 

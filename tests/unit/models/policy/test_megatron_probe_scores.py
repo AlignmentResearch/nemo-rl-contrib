@@ -96,9 +96,7 @@ def probe_policy(request, tiny_llama_model_path, tmp_path, monkeypatch):
     config["worker_extension_cls_fqn"] = LAYER_OUTPUT_WORKER_FQN
     # The model fixture writes new random weights to the same path in every session.
     config["megatron_cfg"]["force_reconvert_from_hf"] = True
-    config["megatron_cfg"]["probe"] = ProbeConfig(
-        enabled=True, checkpoint_dir=str(checkpoint_dir)
-    )
+    config["megatron_cfg"]["probe"] = ProbeConfig(checkpoint_dir=str(checkpoint_dir))
     tokenizer = get_tokenizer(config["tokenizer"])
     config["generation"] = configure_generation_config(config["generation"], tokenizer)
     cluster = RayVirtualCluster(

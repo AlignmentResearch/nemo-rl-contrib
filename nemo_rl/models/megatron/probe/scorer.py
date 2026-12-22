@@ -17,6 +17,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import torch
 from megatron.core.parallel_state import (
@@ -31,6 +32,7 @@ from nemo_rl.models.megatron.probe.capture import ProbeLogitCapture
 from nemo_rl.models.megatron.probe.checkpoint import load_linear_probes
 from nemo_rl.models.megatron.probe.config import ProbeConfig
 from nemo_rl.models.megatron.probe.decoder_blocks import block_output_layer_numbers
+from nemo_rl.models.megatron.probe.linear import LinearProbe
 
 
 class ProbeScorer:
@@ -44,7 +46,7 @@ class ProbeScorer:
         hf_config: PretrainedConfig,
         device: torch.device,
     ):
-        """Load the probes and find their layers. Collective over pipeline stages.
+        """Load the probes and find their layers. Collective over all ranks.
 
         Args:
             config: The enabled ``policy.megatron_cfg.probe`` block.
@@ -53,15 +55,20 @@ class ProbeScorer:
             device: Device of the model.
 
         Raises:
-            FileNotFoundError: If a file of the checkpoint is missing.
-            ValueError: If the checkpoint is malformed or does not fit the model.
+            ValueError: If the checkpoint cannot be loaded or does not fit the model.
         """
         decoder = unwrap_model(model).decoder
+        # Replaying a layer's CUDA graph skips its forward hooks. A pretrained Bridge
+        # config can turn graphs on when megatron_cfg.cuda_graph_impl is not set.
+        if decoder.config.cuda_graph_impl != "none":
+            raise ValueError(
+                "policy.megatron_cfg.probe cannot read a model built with "
+                f"cuda_graph_impl={decoder.config.cuda_graph_impl!r}. Set "
+                "policy.megatron_cfg.cuda_graph_impl=none."
+            )
         layer_numbers = [layer.layer_number for layer in decoder.layers]
-        probes = load_linear_probes(
-            Path(config.checkpoint_dir),
-            hidden_size=decoder.config.hidden_size,
-            device=device,
+        probes = _load_on_every_rank(
+            Path(config.checkpoint_dir), hidden_size=decoder.config.hidden_size
         )
         num_layers = _sum_over_pipeline_stages(
             torch.tensor(len(layer_numbers), device=device)
@@ -81,7 +88,10 @@ class ProbeScorer:
                 f"layer_number: {dict(zip(probed_numbers, num_owners))}."
             )
         self._device = device
-        self._probes = dict(zip(probed_numbers, probes.values()))
+        self._probes = {
+            number: probe.to(device)
+            for number, probe in zip(probed_numbers, probes.values())
+        }
 
     @contextmanager
     def capture(
@@ -145,11 +155,26 @@ class ProbeScorer:
                 f"stage; times each row was scored, by layer_number: {counts}."
             )
         if not logits[:, capture.is_valid].isfinite().all():
-            raise ValueError(
-                "A probe logit is not finite: a probed hidden state is non-finite or "
-                "all zero."
-            )
+            raise ValueError("The probe logit of a valid rollout is not finite.")
         return logits.sigmoid().mean(dim=0).masked_fill(~capture.is_valid, torch.nan)
+
+
+def _load_on_every_rank(
+    checkpoint_dir: Path, *, hidden_size: int
+) -> dict[int, LinearProbe]:
+    """Load on rank 0 and broadcast, so that ranks cannot hold different copies."""
+    payload: list[Any] = [None, None]
+    if torch.distributed.get_rank() == 0:
+        try:
+            payload[0] = load_linear_probes(checkpoint_dir, hidden_size=hidden_size)
+        # The other ranks wait in the broadcast, so every failure has to reach it.
+        except Exception as error:
+            payload[1] = f"{type(error).__name__}: {error}"
+    torch.distributed.broadcast_object_list(payload, src=0)
+    probes, error_message = payload
+    if error_message is not None:
+        raise ValueError(f"Rank 0 could not load {checkpoint_dir}: {error_message}")
+    return probes
 
 
 def _sum_over_pipeline_stages(tensor: torch.Tensor) -> torch.Tensor:

@@ -23,9 +23,7 @@ from tests.unit.models.megatron.probe.conftest import HIDDEN_SIZE, write_layer_p
 
 
 def _load(checkpoint_dir, *, hidden_size=HIDDEN_SIZE):
-    return load_linear_probes(
-        checkpoint_dir, hidden_size=hidden_size, device=torch.device("cpu")
-    )
+    return load_linear_probes(checkpoint_dir, hidden_size=hidden_size)
 
 
 def test_loads_saved_weights_without_touching_the_random_state(
@@ -70,6 +68,14 @@ def test_loads_bfloat16_weights_and_the_input_mean_in_float32(
     assert probe.weight.dtype == probe.input_mean.dtype == torch.float32
 
 
+def test_reports_the_model_the_probe_was_fitted_on(
+    make_probe_checkpoint, capsys
+) -> None:
+    _load(make_probe_checkpoint(model="Qwen/Qwen3.5-2B", model_revision="15852e8c"))
+
+    assert "Qwen/Qwen3.5-2B at revision 15852e8c" in capsys.readouterr().out
+
+
 def test_returns_the_used_layers_in_training_order(make_probe_checkpoint) -> None:
     checkpoint_dir = make_probe_checkpoint(
         trained_layers=(1, 3, 5), layer_rule={"used_layers": [5, 3, 5]}
@@ -107,17 +113,17 @@ def test_rejects_extra_layer_directory(make_probe_checkpoint, name) -> None:
         _load(checkpoint_dir)
 
 
+def test_rejects_padded_layer_directory_names(make_probe_checkpoint) -> None:
+    checkpoint_dir = make_probe_checkpoint(trained_layers=(1,))
+    (checkpoint_dir / "layer_1").rename(checkpoint_dir / "layer_01")
+
+    with pytest.raises(ValueError, match="does not match the layers"):
+        _load(checkpoint_dir)
+
+
 def test_rejects_duplicate_trained_layers(make_probe_checkpoint) -> None:
     with pytest.raises(ValueError, match="does not match the layers"):
         _load(make_probe_checkpoint(trained_layers=(1, 3), layers=[1, 3, 3]))
-
-
-def test_rejects_cross_layer_checkpoint(make_probe_checkpoint) -> None:
-    checkpoint_dir = make_probe_checkpoint()
-    (checkpoint_dir / "config.json").write_text("{}")
-
-    with pytest.raises(ValueError, match="only per-layer linear probes"):
-        _load(checkpoint_dir)
 
 
 def test_rejects_wrong_hidden_size(make_probe_checkpoint) -> None:
@@ -169,6 +175,7 @@ def test_rejects_malformed_metadata(make_probe_checkpoint, metadata) -> None:
         ({"linear.weight": torch.ones(2, HIDDEN_SIZE)}, r"'linear.weight': \(2, 4\)"),
         ({"input_scale": torch.ones(HIDDEN_SIZE)}, r"'input_scale': \(4,\)"),
         ({"input_mean": torch.ones(HIDDEN_SIZE)}, r"'input_mean': \(4,\)"),
+        ({"input_mean": torch.ones(1)}, r"'input_mean': \(1,\)"),
         ({"platt_A": torch.ones(2, 1)}, r"'platt_A': \(2, 1\)"),
         ({"extra.weight": torch.ones(1)}, "extra.weight"),
     ],

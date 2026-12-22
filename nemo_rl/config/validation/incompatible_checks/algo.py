@@ -23,12 +23,10 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
     get_policy_config,
-    get_probe_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
-    is_probe_enabled,
     skips_policy_logprob_pass,
 )
 from nemo_rl.data.energon.config import EnergonSourceConfig
@@ -506,13 +504,15 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         )
 
     # probe
-    if is_probe_enabled(get_probe_config(megatron)) and skips_policy_logprob_pass(
-        loss_fn, grpo.seq_logprob_error_threshold
+    if (
+        megatron is not None
+        and megatron.get("probe") is not None
+        and skips_policy_logprob_pass(loss_fn, grpo.seq_logprob_error_threshold)
     ):
         raise ValueError(
             "policy.megatron_cfg.probe reads the policy logprob pass, which "
             "loss_fn.force_on_policy_ratio skips. Disable loss_fn.force_on_policy_ratio "
-            "or set policy.megatron_cfg.probe.enabled=false."
+            "or set policy.megatron_cfg.probe=null."
         )
 
 

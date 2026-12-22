@@ -77,9 +77,7 @@ from nemo_rl.algorithms.utils import (
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
-    get_probe_config,
     get_required_env_names,
-    is_probe_enabled,
     skips_policy_logprob_pass,
 )
 from nemo_rl.data import DataConfig
@@ -2175,7 +2173,7 @@ def add_probe_masks(message_logs: list[LLMMessageLogType | VLMMessageLogType]) -
         )
         for i, message in enumerate(message_log):
             # The loss mask is zero on assistant messages that come with the prompt.
-            mask = message["token_loss_mask"]
+            mask = cast(torch.Tensor, message["token_loss_mask"])
             message["probe_mask"] = mask if i == last_turn else torch.zeros_like(mask)
 
 
@@ -3807,8 +3805,10 @@ def _grpo_train_impl(
                     add_grpo_token_loss_masks_and_generation_logprobs(
                         repeated_batch["message_log"]
                     )
-                    if is_probe_enabled(
-                        get_probe_config(master_config.policy.get("megatron_cfg"))
+                    megatron_cfg = master_config.policy.get("megatron_cfg")
+                    if (
+                        megatron_cfg is not None
+                        and megatron_cfg.get("probe") is not None
                     ):
                         add_probe_masks(repeated_batch["message_log"])
 

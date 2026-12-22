@@ -28,8 +28,11 @@ class _LayerRule(BaseModel, strict=True):
 
 
 class _ProbeMetadata(BaseModel, strict=True):
-    """The fields of ``probe_metadata.json`` that decide a linear probe's score."""
+    """The fields of ``probe_metadata.json`` that a linear probe's score depends on."""
 
+    # The Hugging Face model whose activations the probe was fitted on.
+    model: str | None = None
+    model_revision: str | None = None
     layers: Annotated[list[int], Field(min_length=1)]
     # Pools the scores of the read tokens; both give the same score on one token.
     eval_sequence_aggregator: Literal["mean", "last"]
@@ -52,14 +55,13 @@ class _LayerProbeConfig(BaseModel, strict=True):
 
 
 def load_linear_probes(
-    checkpoint_dir: Path, *, hidden_size: int, device: torch.device
+    checkpoint_dir: Path, *, hidden_size: int
 ) -> dict[int, LinearProbe]:
-    """Load the linear probes whose probabilities the checkpoint averages into its score.
+    """Load the probes whose probabilities the checkpoint averages into its score, on CPU.
 
     Args:
         checkpoint_dir: Directory with ``probe_metadata.json`` and ``layer_<L>/``.
         hidden_size: Hidden size of the policy the probes will read.
-        device: Where to put the weights.
 
     Returns:
         The probes of ``layer_rule.used_layers``, keyed by 0-based Hugging Face
@@ -72,11 +74,6 @@ def load_linear_probes(
     metadata = _ProbeMetadata.model_validate_json(
         (checkpoint_dir / "probe_metadata.json").read_text()
     )
-    if (checkpoint_dir / "config.json").exists():
-        raise ValueError(
-            f"{checkpoint_dir} holds a config.json of its own, as cross-layer probes "
-            "do; only per-layer linear probes are supported."
-        )
     layer_dirs = sorted(path.name for path in checkpoint_dir.glob("layer_*"))
     if layer_dirs != sorted(f"layer_{layer}" for layer in metadata.layers):
         raise ValueError(
@@ -89,19 +86,20 @@ def load_linear_probes(
             f"{checkpoint_dir}: layer_rule.used_layers {sorted(used_layers)} names "
             f"layers that are not among the trained layers {metadata.layers}."
         )
-    # Unused layers are loaded too, so that a damaged checkpoint is always refused.
-    probes = {
+    print(
+        f"Scoring rollouts with the linear probe {checkpoint_dir}, fitted on "
+        f"{metadata.model} at revision {metadata.model_revision}."
+    )
+    return {
         layer: _load_layer_probe(
-            checkpoint_dir / f"layer_{layer}", hidden_size=hidden_size, device=device
+            checkpoint_dir / f"layer_{layer}", hidden_size=hidden_size
         )
         for layer in metadata.layers
+        if layer in used_layers
     }
-    return {layer: probe for layer, probe in probes.items() if layer in used_layers}
 
 
-def _load_layer_probe(
-    layer_dir: Path, *, hidden_size: int, device: torch.device
-) -> LinearProbe:
+def _load_layer_probe(layer_dir: Path, *, hidden_size: int) -> LinearProbe:
     init_args = _LayerProbeConfig.model_validate_json(
         (layer_dir / "config.json").read_text()
     ).init_args
@@ -113,7 +111,7 @@ def _load_layer_probe(
 
     # Building the probe from the saved tensors, not through nn.Linear, keeps
     # weight initialization from advancing the policy's random state.
-    saved = torch.load(layer_dir / "model.pt", map_location=device, weights_only=True)
+    saved = torch.load(layer_dir / "model.pt", map_location="cpu", weights_only=True)
     shapes = {name: tuple(tensor.shape) for name, tensor in saved.items()}
     expected_shapes = {
         "linear.weight": (1, hidden_size),

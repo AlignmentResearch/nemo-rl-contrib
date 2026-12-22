@@ -66,14 +66,14 @@ def test_other_families_keep_one_layer_per_block(hf_config) -> None:
         (MambaConfig(num_hidden_layers=4), 4, "model_type='mamba'"),
         # An unsplit Qwen3.5 decoder, for which doubling would pick a wrong layer.
         (Qwen3_5TextConfig(num_hidden_layers=4), 4, "Expected 2 Megatron layer"),
-        (LlamaConfig(num_hidden_layers=2), 2, r"blocks \[2, 5\]"),
+        (LlamaConfig(num_hidden_layers=2), 2, r"blocks \[-1, 2\]"),
     ],
-    ids=["unknown_family", "changed_layout", "beyond_depth"],
+    ids=["unknown_family", "changed_layout", "outside_the_model"],
 )
 def test_rejects_models_it_cannot_translate(
     hf_config: PretrainedConfig, num_megatron_layers, match
 ) -> None:
     with pytest.raises(ValueError, match=match):
         block_output_layer_numbers(
-            [1, 2, 5], hf_config=hf_config, num_megatron_layers=num_megatron_layers
+            [-1, 1, 2], hf_config=hf_config, num_megatron_layers=num_megatron_layers
         )
