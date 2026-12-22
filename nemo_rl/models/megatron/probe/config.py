@@ -39,6 +39,6 @@ class ProbeConfig(BaseModel, extra="forbid"):
     # 0-based decoder blocks whose sigmoids are averaged into the score. None
     # reads the checkpoint's own layer_rule.used_layers.
     layers: Annotated[list[NonNegativeInt], Field(min_length=1)] | None = None
-    # The one token read per rollout. The default is the token before the closing
-    # end-of-turn token, which is what the published linear probes are trained on.
+    # The one token read per rollout. Published linear probes are trained on the
+    # token before end-of-turn: the second-last one if the rollout ended its turn.
     position: ProbePosition = "second_last_generated_token"
