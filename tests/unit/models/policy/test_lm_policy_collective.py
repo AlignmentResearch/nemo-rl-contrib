@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import pytest
+import torch
 
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.megatron.probe.config import ProbeConfig, ProbeConfigDisabled
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 
@@ -336,3 +339,41 @@ def test_policy_forwards_packed_collective_options_to_workers():
             },
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("megatron_cfg", "expected"),
+    [
+        (
+            {"probe": ProbeConfig(enabled=True, checkpoint_dir="/probe")},
+            {"return_probe_scores": True},
+        ),
+        ({"probe": ProbeConfigDisabled(enabled=False)}, None),
+        ({}, None),
+    ],
+)
+def test_policy_asks_for_probe_scores_only_with_a_probe(megatron_cfg, expected):
+    """Automodel workers do not accept the keyword, so it must stay absent."""
+    seen = []
+
+    class WorkerGroup:
+        def run_all_workers_sharded_data(self, method_name, **kwargs):
+            seen.append((method_name, kwargs["common_kwargs"]))
+
+        def get_all_worker_results(self, _futures):
+            return [
+                {"logprobs": torch.zeros(1, 2), "probe_scores": torch.tensor([score])}
+                for score in (0.25, 0.75)
+            ]
+
+    policy = Policy.__new__(Policy)
+    policy.worker_group = WorkerGroup()
+    policy.cfg = {"megatron_cfg": megatron_cfg}
+    policy.debug_payload_metrics = False
+    policy._shard_for_logprob = lambda data: ([data], None)
+
+    result = policy.get_logprobs(BatchedDataDict())
+
+    assert seen == [("get_logprobs", expected)]
+    # Data-parallel shards come back in batch order.
+    assert result["probe_scores"].tolist() == [0.25, 0.75]

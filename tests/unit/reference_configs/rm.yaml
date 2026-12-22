@@ -106,6 +106,9 @@ policy:
     activation_checkpointing: false
     # Clear the RoPE cache and MoE dispatcher tensors after training; see MegatronConfig.
     clear_memory_caches_before_refit: false
+    # Score rollouts with frozen linear probes; synchronous GRPO only. See the "Probe Scores" guide.
+    probe:
+      enabled: false
     tensor_model_parallel_size: 2
     pipeline_model_parallel_size: 2
     context_parallel_size: 1

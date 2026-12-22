@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict
 
 import ray
 import torch
@@ -30,6 +30,8 @@ class LogprobOutputSpec(TypedDict):
     """Token log probabilities; filtered unsupported tokens retain -inf."""
 
     logprobs: torch.Tensor
+    # [B] probe score of each rollout, NaN for one that ends without a token to probe.
+    probe_scores: NotRequired[torch.Tensor]
 
 
 class ReferenceLogprobOutputSpec(TypedDict):

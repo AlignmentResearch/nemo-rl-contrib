@@ -76,6 +76,7 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.config.utils import get_probe_config, is_probe_enabled
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -128,6 +129,7 @@ from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_obj_from_pp_rank,
     broadcast_tensors_from_last_stage,
 )
+from nemo_rl.models.megatron.probe.scorer import ProbeScorer
 from nemo_rl.models.megatron.router_replay import (
     router_replay_enabled,
     router_replay_layout,
@@ -1113,6 +1115,21 @@ class MegatronPolicyWorkerImpl(
         self._first_train_step_param_sync_func = None
         if self.should_disable_forward_pre_hook and self._forward_pre_hook_enabled():
             self._disable_forward_pre_hook_until_next_train_step()
+
+        # Teacher and generation workers copy this config but are never probed.
+        probe_config = get_probe_config(config["megatron_cfg"])
+        if init_optimizer and is_probe_enabled(probe_config):
+            if processor is not None:
+                raise ValueError(
+                    "policy.megatron_cfg.probe supports text-only training; this "
+                    "entrypoint trains with a multimodal processor."
+                )
+            self._probe_scorer = ProbeScorer(
+                probe_config,
+                model=self.model,
+                hf_config=self.megatron_bridge.hf_pretrained.config,
+                device=torch.device("cuda", local_rank),
+            )
 
         # Whether the model packs sequences + CP-shards inside its own forward
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
@@ -2818,6 +2835,7 @@ class MegatronPolicyWorkerImpl(
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
         keep_on_gpu: bool = False,
+        return_probe_scores: bool = False,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -2834,6 +2852,7 @@ class MegatronPolicyWorkerImpl(
           other ranks get an empty BatchedDataDict.
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
+          With ``return_probe_scores``, the leader also gets "probe_scores" with shape [batch_size].
         """
         self.timer.start("get_logprobs")
         no_grad = torch.no_grad()
@@ -2887,7 +2906,21 @@ class MegatronPolicyWorkerImpl(
             require=require_router_replay,
         )
 
-        with maybe_r3_trace_stage("prev-logprob", enabled=use_router_replay):
+        probe_context = (
+            self._probe_scorer.capture(
+                self.model,
+                token_mask=data["token_mask"],
+                seq_length=padded_seq_length,
+                micro_batch_size=micro_batch_size,
+            )
+            if return_probe_scores
+            else nullcontext()
+        )
+
+        with (
+            maybe_r3_trace_stage("prev-logprob", enabled=use_router_replay),
+            probe_context as probe_capture,
+        ):
             list_of_logprobs = megatron_forward_backward(
                 model=self.model,
                 data_iterator=mb_iterator,
@@ -2904,6 +2937,13 @@ class MegatronPolicyWorkerImpl(
                 use_router_replay=use_router_replay,
                 router_replay_train=False,
             )
+
+        # Every pipeline stage joins this reduction, so it precedes the early returns.
+        probe_scores = (
+            self._probe_scorer.scores(probe_capture)
+            if probe_capture is not None
+            else None
+        )
 
         if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
             tensors: dict[str, Optional[torch.Tensor]] = {
@@ -2933,6 +2973,8 @@ class MegatronPolicyWorkerImpl(
         )
         cpu_logprobs.copy_(logprobs, non_blocking=False)
         result = BatchedDataDict[LogprobOutputSpec](logprobs=cpu_logprobs)
+        if probe_scores is not None:
+            result["probe_scores"] = probe_scores.cpu()
         return result
 
     def _resolve_output_layer_owner(self) -> Optional[Any]:

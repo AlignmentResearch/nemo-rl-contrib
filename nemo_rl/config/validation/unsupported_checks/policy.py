@@ -23,8 +23,10 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
     get_policy_configs,
+    get_probe_config,
     is_automodel_enabled,
     is_megatron_enabled,
+    is_probe_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -42,6 +44,7 @@ def _check_automodel(
     assert is_automodel_enabled(automodel)
 
     # resolve config
+    megatron = policy.get("megatron_cfg")
     pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
     cp_enabled = automodel["context_parallel_size"] > 1
     sp_enabled = automodel.get("sequence_parallel", False)
@@ -99,6 +102,14 @@ def _check_automodel(
                 condition="using an Automodel policy with SingleController",
                 suggestion="use full-parameter text training in bf16 or fp32 with TP=1. Disable router replay when the generation backend is not vLLM.",
             )
+
+    # probe
+    if is_probe_enabled(get_probe_config(megatron)):
+        raise_unsupported_feature(
+            feature=f"{path}.megatron_cfg.probe",
+            condition=f"using Automodel for {path}",
+            suggestion=f"use the Megatron backend or set {path}.megatron_cfg.probe.enabled=false.",
+        )
 
     # sft v2 policy backend
     if entrypoint == EntryPoint.SFT_V2 and path == "policy":
@@ -230,6 +241,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
 
     # resolve config
     packing = policy.get("sequence_packing")
+    dynamic_batching = policy.get("dynamic_batching")
     generation = policy.get("generation")
     draft = get_draft_config(policy)
     ddp = megatron.get("distributed_data_parallel_config")
@@ -279,6 +291,51 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 feature="fused linear logprobs",
                 condition=f"training a Megatron draft for {path}",
                 suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false.",
+            )
+
+    # probe
+    if is_probe_enabled(get_probe_config(megatron)):
+        # only the policy pass of GRPO asks for scores and logs them
+        if entrypoint != EntryPoint.GRPO or path != "policy":
+            raise_unsupported_feature(
+                feature=f"{path}.megatron_cfg.probe",
+                condition=f"using {entrypoint.value}",
+                suggestion="enable the probe only under policy with a legacy GRPO entrypoint such as run_grpo.py.",
+            )
+
+        # The probe indexes [sequence, batch, hidden] layer outputs in batch order.
+        tp_enabled = megatron["tensor_model_parallel_size"] > 1
+        unsupported_probe_options = [
+            name
+            for name, enabled in (
+                (f"{path}.sequence_packing.enabled", packing_enabled),
+                (
+                    f"{path}.dynamic_batching.enabled",
+                    dynamic_batching and dynamic_batching["enabled"],
+                ),
+                (
+                    f"{path}.megatron_cfg.context_parallel_size > 1",
+                    megatron["context_parallel_size"] > 1,
+                ),
+                (f"{path}.megatron_cfg.tensor_model_parallel_size > 1", tp_enabled),
+                (
+                    f"{path}.megatron_cfg.sequence_parallel",
+                    tp_enabled and megatron["sequence_parallel"],
+                ),
+                # Replaying a layer's graph skips its forward hooks.
+                (
+                    f"{path}.megatron_cfg.cuda_graph_impl",
+                    megatron.get("cuda_graph_impl") not in (None, "none"),
+                ),
+                (f"{path}.is_vlm", policy.get("is_vlm")),
+            )
+            if enabled
+        ]
+        if unsupported_probe_options:
+            raise_unsupported_feature(
+                feature=", ".join(unsupported_probe_options),
+                condition=f"using {path}.megatron_cfg.probe",
+                suggestion=f"disable these options or set {path}.megatron_cfg.probe.enabled=false.",
             )
 
     # use_fused_linear_logprobs

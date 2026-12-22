@@ -6328,6 +6328,45 @@ def test_grpo_train_logprob_pass_receives_the_statistics_mask(
     assert torch.equal(train_data["sample_mask"], torch.zeros(1))
 
 
+@pytest.mark.parametrize(
+    ("probe_scores", "expected_mean", "expected_invalid"),
+    [
+        ([0.25, 0.75], 0.5, 0),
+        ([float("nan"), 0.75], 0.75, 1),
+        ([float("nan"), float("nan")], None, 2),
+    ],
+)
+def test_grpo_train_logs_probe_scores(
+    mock_grpo_components, probe_scores, expected_mean, expected_invalid
+):
+    """Probe scores are logged per rollout and reduced, and stay out of training."""
+    batch = _two_row_rollout_batch(
+        mock_grpo_components, total_reward=[0.0, 1.0], loss_multiplier=[1.0, 1.0]
+    )
+    policy = mock_grpo_components["policy"]
+    policy.get_logprobs.side_effect = lambda data, **_kw: {
+        "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32),
+        "probe_scores": torch.tensor(probe_scores),
+    }
+    policy.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
+        "reference_logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
+    }
+
+    train_data = _run_grpo_train_step_on_batch(mock_grpo_components, grpo_train, batch)
+
+    logger = mock_grpo_components["logger"]
+    metrics = _logged_train_metrics_with_key(logger, "probe_score/num_invalid")
+    assert metrics["probe_score/num_invalid"] == expected_invalid
+    assert metrics.get("probe_score/mean") == expected_mean
+    (train_dump,) = [
+        call.args[0]
+        for call in logger.log_batched_dict_as_jsonl.call_args_list
+        if call.args[1].startswith("train_data_step")
+    ]
+    assert train_dump["probe_scores"] == pytest.approx(probe_scores, nan_ok=True)
+    assert "probe_scores" not in train_data
+
+
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 def test_grpo_train_include_kl_in_reward_sees_real_logprobs_of_masked_rows(
     mock_grpo_components, train_func, monkeypatch

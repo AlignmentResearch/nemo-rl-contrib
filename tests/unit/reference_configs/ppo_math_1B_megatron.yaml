@@ -180,6 +180,9 @@ policy:
     activation_checkpointing: false
     # Clear the RoPE cache and MoE dispatcher tensors after training; see MegatronConfig.
     clear_memory_caches_before_refit: false
+    # Score rollouts with frozen linear probes; synchronous GRPO only. See the "Probe Scores" guide.
+    probe:
+      enabled: false
     fine_grained_activation_offloading: false
     offload_modules: null
     converter_type: "Qwen2ForCausalLM"

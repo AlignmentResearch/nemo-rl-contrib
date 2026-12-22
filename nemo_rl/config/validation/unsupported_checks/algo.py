@@ -22,10 +22,12 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
     get_policy_config,
+    get_probe_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
+    is_probe_enabled,
     is_validation_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -156,6 +158,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     opd = config.on_policy_distillation
+    megatron = config.policy.get("megatron_cfg")
 
     # full-vocabulary distillation
     if opd is not None and opd.enabled and opd.full is not None and opd.full.enabled:
@@ -163,6 +166,16 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             feature="on_policy_distillation.full",
             condition="using legacy GRPO",
             suggestion="use SingleController.",
+        )
+
+    # probe
+    if is_probe_enabled(get_probe_config(megatron)) and is_async_grpo_enabled(
+        config, entrypoint=EntryPoint.GRPO
+    ):
+        raise_unsupported_feature(
+            feature="policy.megatron_cfg.probe",
+            condition="using async GRPO",
+            suggestion="set grpo.async_grpo.enabled=false or policy.megatron_cfg.probe.enabled=false.",
         )
 
     # agent_overrides

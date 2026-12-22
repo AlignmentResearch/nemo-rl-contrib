@@ -2986,6 +2986,15 @@ def _placeholder_seq_logprob_error_metrics() -> dict[str, float]:
     }
 
 
+def _probe_score_metrics(probe_scores: torch.Tensor) -> dict[str, float]:
+    """Reduce per-rollout probe scores, where NaN marks a rollout without a score."""
+    is_valid = ~probe_scores.isnan()
+    metrics: dict[str, float] = {"probe_score/num_invalid": (~is_valid).sum().item()}
+    if is_valid.any():
+        metrics["probe_score/mean"] = probe_scores[is_valid].mean().item()
+    return metrics
+
+
 def _resolve_logprob_skip_flags(
     master_config: MasterConfig,
 ) -> tuple[bool, bool | None]:
@@ -3881,6 +3890,7 @@ def _grpo_train_impl(
                     if not skip_prev_logprobs:
                         prev_lp_result = policy.get_logprobs(logprob_data, timer=timer)
                         train_data["prev_logprobs"] = prev_lp_result["logprobs"]
+                        probe_scores = prev_lp_result.get("probe_scores")
                     else:
                         print(
                             "▶ Skipping prev_logprobs (force_on_policy_ratio=True)...",
@@ -3889,6 +3899,7 @@ def _grpo_train_impl(
                         train_data["prev_logprobs"] = torch.zeros_like(
                             train_data["generation_logprobs"]
                         )
+                        probe_scores = None
 
                     if not skip_reference_logprobs:
                         train_data["reference_policy_logprobs"] = (
@@ -4186,6 +4197,8 @@ def _grpo_train_impl(
 
                 # Always log sequence-level error metrics (useful for deciding threshold)
                 metrics.update(seq_logprob_error_metrics)
+                if probe_scores is not None:
+                    metrics.update(_probe_score_metrics(probe_scores))
 
                 ## Checkpointing
                 consumed_samples += master_config.grpo.num_prompts_per_step
@@ -4332,6 +4345,8 @@ def _grpo_train_impl(
                     "generation_logprobs"
                 ].tolist()
                 log_data["prev_logprobs"] = train_data["prev_logprobs"].tolist()
+                if probe_scores is not None:
+                    log_data["probe_scores"] = probe_scores.tolist()
 
                 logger.log_batched_dict_as_jsonl(
                     log_data, f"train_data_step{total_steps + 1}.jsonl"

@@ -16,9 +16,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.models.megatron.probe.config import ProbeConfig, ProbeConfigDisabled
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
@@ -69,6 +70,16 @@ def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
         return None
 
     return coerce_draft_config(draft)
+
+
+def get_probe_config(
+    megatron: MegatronConfig | MegatronConfigDisabled | None,
+) -> ProbeConfig | ProbeConfigDisabled | None:
+    """Read a validated probe block or a raw one from the reward-model environment."""
+    probe = megatron.get("probe") if megatron is not None else None
+    if probe is None:
+        return None
+    return TypeAdapter(ProbeConfig | ProbeConfigDisabled).validate_python(probe)
 
 
 def get_generation_config(config: BaseModel) -> GenerationConfig | None:
@@ -173,6 +184,13 @@ def is_automodel_enabled(
 ) -> TypeIs[AutomodelConfig]:
     """Return whether the Automodel training backend is enabled."""
     return automodel is not None and automodel["enabled"] is True
+
+
+def is_probe_enabled(
+    probe: ProbeConfig | ProbeConfigDisabled | None,
+) -> TypeIs[ProbeConfig]:
+    """Return whether rollouts are scored with a frozen probe."""
+    return probe is not None and probe.enabled is True
 
 
 def skips_policy_logprob_pass(
