@@ -35,6 +35,12 @@ from nemo_rl.models.megatron.probe.decoder_blocks import block_output_layer_numb
 from nemo_rl.models.megatron.probe.linear import LinearProbe
 
 
+def _text_decoder(model: nn.Module) -> nn.Module:
+    """Return the decoder; multimodal models keep it under ``language_model``."""
+    model = unwrap_model(model)
+    return getattr(model, "language_model", model).decoder
+
+
 class ProbeScorer:
     """Frozen linear probes held by a policy worker, outside its model and optimizer."""
 
@@ -57,7 +63,7 @@ class ProbeScorer:
         Raises:
             ValueError: If the checkpoint cannot be loaded or does not fit the model.
         """
-        decoder = unwrap_model(model).decoder
+        decoder = _text_decoder(model)
         # Replaying a layer's CUDA graph skips its forward hooks. A pretrained Bridge
         # config can turn graphs on when megatron_cfg.cuda_graph_impl is not set.
         if decoder.config.cuda_graph_impl != "none":
@@ -121,7 +127,7 @@ class ProbeScorer:
             micro_batch_size=micro_batch_size,
             device=self._device,
         )
-        with capture.capture_context(unwrap_model(model).decoder.layers):
+        with capture.capture_context(_text_decoder(model).layers):
             yield capture
 
     def scores(self, capture: ProbeLogitCapture) -> torch.Tensor:

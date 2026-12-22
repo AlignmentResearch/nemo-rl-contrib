@@ -214,6 +214,26 @@ def test_scores_a_wrapped_model(
     torch.testing.assert_close(scores, expected)
 
 
+def test_scores_a_model_that_keeps_its_decoder_under_language_model(
+    make_probe_checkpoint, hidden_states, probe_mask
+) -> None:
+    checkpoint_dir = make_probe_checkpoint(trained_layers=(1,))
+    model = nn.Module()
+    model.language_model = _Stage([1, 2])
+    model.forward = model.language_model.forward
+
+    scores = _score(
+        checkpoint_dir,
+        model,
+        hidden_states,
+        probe_mask,
+        hf_config=LlamaConfig(num_hidden_layers=2),
+    )
+
+    expected = _expected_scores(checkpoint_dir, hidden_states, {1: 2})
+    torch.testing.assert_close(scores, expected)
+
+
 @pytest.mark.parametrize(
     ("first_numbers", "last_numbers"),
     [
